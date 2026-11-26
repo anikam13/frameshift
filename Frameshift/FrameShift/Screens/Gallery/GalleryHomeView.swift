@@ -35,6 +35,8 @@ struct GalleryHomeView: View {
     /// tile's context-menu press, the scroll view taking the touch) — without
     /// it a cancelled drag left the scroll view disabled for good.
     @GestureState private var pageDragLive = false
+    /// iOS 18+: the UIKit sideways pan (`HorizontalPagePan`) is live.
+    @State private var pagePanLive = false
     @State private var isPaging = false
     /// A sideways drag that started on a tile must not also open it.
     @State private var suppressTileTap = false
@@ -91,7 +93,7 @@ struct GalleryHomeView: View {
                 }
             }
             .scrollIndicators(.hidden)
-            .scrollDisabled(pageDragLive && pageDragIsHorizontal == true)
+            .scrollDisabled((pageDragLive || pagePanLive) && pageDragIsHorizontal == true)
         }
         .background(Color(.systemBackground).ignoresSafeArea())
         .overlayPreferenceValue(TourAnchorKey.self) { anchors in
@@ -360,11 +362,36 @@ struct GalleryHomeView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .simultaneousGesture(pageDrag(width: width), including: tourStep == nil ? .all : .subviews)
-            .onChange(of: pageDragLive) { _, live in
-                guard !live else { return }
+            .modifier(pageSwipe(width: width))
+    }
+
+    /// iOS 18+: a UIKit pan that only *begins* for a sideways motion, so a
+    /// vertical drag that starts on a tile goes straight to the scroll view.
+    /// (A SwiftUI `DragGesture` here, even as a simultaneous gesture, won the
+    /// touch over the scroll view whenever it landed on a tile, and the grid
+    /// only scrolled from the gaps or while it was still moving.)
+    /// iOS 17 keeps the SwiftUI drag.
+    private func pageSwipe(width: CGFloat) -> PageSwipeModifier<some Gesture> {
+        PageSwipeModifier(
+            isEnabled: tourStep == nil,
+            legacyDrag: pageDrag(width: width),
+            legacyDragLive: pageDragLive,
+            onBegan: {
+                pagePanLive = true
+                if !isPaging { pageDragIsHorizontal = true }
+            },
+            onChanged: { pageDragChanged($0) },
+            onEnded: { translation, predicted in
+                pageDragEnded(translation: translation, predicted: predicted, width: width)
+                pagePanLive = false
                 finishPageDrag()
-            }
+            },
+            onCancelled: {
+                pagePanLive = false
+                finishPageDrag()
+            },
+            onLegacyDragFinished: { finishPageDrag() }
+        )
     }
 
     /// 0 = Explore, 1 = Yours; drives the switch's thumb during a drag.
@@ -377,32 +404,37 @@ struct GalleryHomeView: View {
     private func pageDrag(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12)
             .updating($pageDragLive) { _, live, _ in live = true }
-            .onChanged { value in
-                guard !isPaging else { return }
-                let t = value.translation
-                if pageDragIsHorizontal == nil {
-                    pageDragIsHorizontal = abs(t.width) > abs(t.height) * 1.3
-                }
-                guard pageDragIsHorizontal == true else { return }
-                suppressTileTap = true
-                // Nothing beyond Explore (left) or Yours (right): resist.
-                let outward = (source == .explore && t.width > 0) || (source == .yours && t.width < 0)
-                pageOffset = outward ? t.width * 0.2 : t.width
-            }
+            .onChanged { pageDragChanged($0.translation) }
             .onEnded { value in
                 // Cleanup (axis, tap suppression) runs in `finishPageDrag`,
                 // which also covers cancelled drags.
-                guard pageDragIsHorizontal == true, !isPaging else { return }
-                let travel = value.translation.width
-                let flick = value.predictedEndTranslation.width
-                if source == .explore, travel < -width * 0.3 || flick < -width * 0.6 {
-                    switchSource(to: .yours)
-                } else if source == .yours, travel > width * 0.3 || flick > width * 0.6 {
-                    switchSource(to: .explore)
-                } else {
-                    withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
-                }
+                pageDragEnded(translation: value.translation, predicted: value.predictedEndTranslation, width: width)
             }
+    }
+
+    private func pageDragChanged(_ t: CGSize) {
+        guard !isPaging else { return }
+        if pageDragIsHorizontal == nil {
+            pageDragIsHorizontal = abs(t.width) > abs(t.height) * 1.3
+        }
+        guard pageDragIsHorizontal == true else { return }
+        suppressTileTap = true
+        // Nothing beyond Explore (left) or Yours (right): resist.
+        let outward = (source == .explore && t.width > 0) || (source == .yours && t.width < 0)
+        pageOffset = outward ? t.width * 0.2 : t.width
+    }
+
+    private func pageDragEnded(translation: CGSize, predicted: CGSize, width: CGFloat) {
+        guard pageDragIsHorizontal == true, !isPaging else { return }
+        let travel = translation.width
+        let flick = predicted.width
+        if source == .explore, travel < -width * 0.3 || flick < -width * 0.6 {
+            switchSource(to: .yours)
+        } else if source == .yours, travel > width * 0.3 || flick > width * 0.6 {
+            switchSource(to: .explore)
+        } else {
+            withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
+        }
     }
 
     /// Runs when the page drag ends *or is cancelled*: clears the axis lock,
@@ -414,7 +446,7 @@ struct GalleryHomeView: View {
         }
         Task {
             try? await Task.sleep(for: .milliseconds(250))
-            if !pageDragLive { suppressTileTap = false }
+            if !pageDragLive, !pagePanLive { suppressTileTap = false }
         }
     }
 
@@ -684,6 +716,104 @@ private struct SubjectToggle: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+// MARK: - Page swipe
+
+/// Installs the Explore / Yours swipe: `HorizontalPagePan` on iOS 18+, the
+/// SwiftUI drag (simultaneous with the scroll view) on iOS 17.
+struct PageSwipeModifier<LegacyDrag: Gesture>: ViewModifier {
+    let isEnabled: Bool
+    let legacyDrag: LegacyDrag
+    let legacyDragLive: Bool
+    let onBegan: () -> Void
+    let onChanged: (CGSize) -> Void
+    let onEnded: (_ translation: CGSize, _ predicted: CGSize) -> Void
+    let onCancelled: () -> Void
+    let onLegacyDragFinished: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.gesture(HorizontalPagePan(
+                isEnabled: isEnabled,
+                onBegan: onBegan,
+                onChanged: onChanged,
+                onEnded: onEnded,
+                onCancelled: onCancelled
+            ))
+        } else {
+            content
+                .simultaneousGesture(legacyDrag, including: isEnabled ? .all : .subviews)
+                .onChange(of: legacyDragLive) { _, live in
+                    guard !live else { return }
+                    onLegacyDragFinished()
+                }
+        }
+    }
+}
+
+/// A pan that fails at once unless the touch is moving sideways, and runs
+/// alongside the scroll view's own pan. When it begins it cancels the
+/// touch for the tile underneath (no tap, no context menu).
+@available(iOS 18.0, *)
+struct HorizontalPagePan: UIGestureRecognizerRepresentable {
+    var isEnabled: Bool
+    var onBegan: () -> Void
+    var onChanged: (CGSize) -> Void
+    var onEnded: (_ translation: CGSize, _ predicted: CGSize) -> Void
+    var onCancelled: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        pan.isEnabled = isEnabled
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let t = recognizer.translation(in: recognizer.view)
+        let translation = CGSize(width: t.x, height: t.y)
+        switch recognizer.state {
+        case .began:
+            onBegan()
+            onChanged(translation)
+        case .changed:
+            onChanged(translation)
+        case .ended:
+            // Roughly where a flick would carry on to (as `predictedEndTranslation`).
+            let v = recognizer.velocity(in: recognizer.view)
+            onEnded(translation, CGSize(width: t.x + v.x * 0.25, height: t.y + v.y * 0.25))
+        case .cancelled, .failed:
+            onCancelled()
+        default:
+            break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
+            var motion = pan.velocity(in: pan.view)
+            if motion == .zero { motion = pan.translation(in: pan.view) }
+            return abs(motion.x) > abs(motion.y) * 1.3
+        }
+
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }
 
