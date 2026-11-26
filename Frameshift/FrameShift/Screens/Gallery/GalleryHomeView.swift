@@ -3,7 +3,7 @@ import PhotosUI
 
 /// The gallery home (Paper page "02 · Discovery"). Compact FrameShift
 /// wordmark with Resume Camera, `+` import and `⋯`; one merged favorites +
-/// recent row; an Explore / Yours switch; Explore composition chips; and a
+/// recent row; an Explore / Yours switch; composition chips; and a
 /// 2-column photo grid. The switch and chips stay pinned while the quick row
 /// scrolls away. Follows the system appearance (the camera is always dark).
 struct GalleryHomeView: View {
@@ -15,6 +15,8 @@ struct GalleryHomeView: View {
 
     @State private var source: Source = .explore
     @State private var filter: CompositionFilter = .all
+    /// Yours keeps its own chip selection.
+    @State private var yoursFilter: CompositionFilter = .all
     /// Explore's Women / Men toggle; nil = everyone.
     @State private var subject: SampleReferencePack.Subject?
     @State private var picks: [PhotosPickerItem] = []
@@ -69,7 +71,16 @@ struct GalleryHomeView: View {
                     guard let subject else { return true }
                     return photo.bundledAssetName.flatMap { CuratedCatalog.subject(for: $0) } == subject
                 }
-        case .yours:   return appState.importedReferences
+        case .yours:
+            return appState.importedReferences.filter(activeFilter(.yours).matches)
+        }
+    }
+
+    /// A Yours chip that no longer has photos (removed or retagged) falls back to All.
+    private func activeFilter(_ source: Source) -> CompositionFilter {
+        switch source {
+        case .explore: return filter
+        case .yours:   return availableFilters(.yours).contains(yoursFilter) ? yoursFilter : .all
         }
     }
 
@@ -293,35 +304,52 @@ struct GalleryHomeView: View {
         VStack(spacing: 0) {
             SourceSwitch(selection: source, progress: pageProgress) { switchSource(to: $0) }
                 .padding(.horizontal, 16)
-            // Explore's chips (62pt row) fold away with the page drag
-            // instead of vanishing at the end of it, so the grid never jumps.
+            // Each page's chips cross-fade with the page drag. Yours folds
+            // its row away (62pt → 20pt) while it has no categories yet, so
+            // the grid never jumps at the end of a drag.
             let explore = 1 - pageProgress
-            chips
-                .frame(height: 20 + 42 * explore, alignment: .top)
-                .clipped()
-                .opacity(max(0, explore * 1.6 - 0.6))
-                .allowsHitTesting(explore > 0.5)
-                .accessibilityHidden(explore < 0.5)
+            let yours = pageProgress
+            let yoursHasChips = availableFilters(.yours).count > 1
+            ZStack(alignment: .topLeading) {
+                chips(.explore)
+                    .opacity(max(0, explore * 1.6 - 0.6))
+                    .allowsHitTesting(explore > 0.5)
+                    .accessibilityHidden(explore < 0.5)
+                if yoursHasChips {
+                    chips(.yours)
+                        .opacity(max(0, yours * 1.6 - 0.6))
+                        .allowsHitTesting(yours > 0.5)
+                        .accessibilityHidden(yours < 0.5)
+                }
+            }
+            .frame(height: 20 + 42 * (explore + (yoursHasChips ? yours : 0)), alignment: .top)
+            .clipped()
         }
         .padding(.top, appState.quickAccessReferences.isEmpty ? 8 : 0)
         .background(Color(.systemBackground))
     }
 
-    private var availableFilters: [CompositionFilter] {
-        CompositionFilter.allCases.filter { option in
-            option == .all || appState.curatedReferences.contains(where: option.matches)
+    /// Only categories that have at least one photo on that page.
+    private func availableFilters(_ source: Source) -> [CompositionFilter] {
+        let refs = source == .explore ? appState.curatedReferences : appState.importedReferences
+        return CompositionFilter.allCases.filter { option in
+            option == .all || refs.contains(where: option.matches)
         }
     }
 
-    private var chips: some View {
+    private func chips(_ source: Source) -> some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                SubjectToggle(selection: $subject)
-                Divider().frame(height: 20)
-                ForEach(availableFilters, id: \.self) { option in
-                    let selected = option == filter
+                if source == .explore {
+                    SubjectToggle(selection: $subject)
+                    Divider().frame(height: 20)
+                }
+                ForEach(availableFilters(source), id: \.self) { option in
+                    let selected = option == activeFilter(source)
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) { filter = option }
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            if source == .explore { filter = option } else { yoursFilter = option }
+                        }
                     } label: {
                         Text(option.title)
                             .font(.system(.footnote, weight: .medium))
@@ -565,11 +593,44 @@ struct GalleryHomeView: View {
             Label("Share", systemImage: "square.and.arrow.up")
         }
         if !photo.isCurated {
+            categoriesMenu(photo)
             Button(role: .destructive) {
                 removeCandidate = photo
             } label: {
                 Label("Remove", systemImage: "trash")
             }
+        }
+    }
+
+    /// Imports: tick categories on or off. Starts from the automatic ones;
+    /// matching them again (or Use Automatic) goes back to automatic.
+    private func categoriesMenu(_ photo: ReferencePhoto) -> some View {
+        let current = photo.categories
+        let automatic = CompositionFilter.automatic(for: photo.spec)
+        return Menu {
+            ForEach(CompositionFilter.taggable, id: \.self) { option in
+                Button {
+                    var updated = current
+                    if updated.contains(option) { updated.remove(option) } else { updated.insert(option) }
+                    appState.setReferenceCategories(id: photo.id, categories: updated == automatic ? nil : updated)
+                } label: {
+                    if current.contains(option) {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+            }
+            if photo.userCategories != nil {
+                Divider()
+                Button {
+                    appState.setReferenceCategories(id: photo.id, categories: nil)
+                } label: {
+                    Label("Use Automatic", systemImage: "arrow.uturn.backward")
+                }
+            }
+        } label: {
+            Label("Categories", systemImage: "tag")
         }
     }
 

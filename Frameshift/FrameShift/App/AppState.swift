@@ -205,6 +205,13 @@ class AppState: ObservableObject {
         setActiveReference(id: id)   // persists the manifest
     }
 
+    /// nil returns an import to automatic categories.
+    func setReferenceCategories(id: UUID, categories: Set<CompositionFilter>?) {
+        guard let index = references.firstIndex(where: { $0.id == id }) else { return }
+        references[index].userCategories = categories
+        persistManifest()
+    }
+
     func setReferenceFavorite(id: UUID, isFavorite: Bool) {
         guard let index = references.firstIndex(where: { $0.id == id }) else { return }
         references[index].isFavorite = isFavorite
@@ -431,7 +438,8 @@ class AppState: ObservableObject {
                 bundledAssetName: $0.bundledAssetName,
                 isFavorite: $0.isFavorite,
                 useCount: $0.useCount,
-                lastUsedAt: $0.lastUsedAt
+                lastUsedAt: $0.lastUsedAt,
+                userCategories: $0.categories.map { Set($0.compactMap(CompositionFilter.init(rawValue:))) }
             )
         }
         if let activeID = restored.activeID,
@@ -639,7 +647,8 @@ class AppState: ObservableObject {
                     bundledAssetName: photo.bundledAssetName,
                     isFavorite: photo.isFavorite ? true : nil,
                     useCount: photo.useCount > 0 ? photo.useCount : nil,
-                    lastUsedAt: photo.lastUsedAt
+                    lastUsedAt: photo.lastUsedAt,
+                    categories: photo.userCategories.map { $0.map(\.rawValue).sorted() }
                 )
             }
         ))

@@ -139,11 +139,37 @@ nonisolated struct VisionAnalyzer {
             recommendedZoom: recommendedZoom,
             bodyCoverage: coverage,
             angleLook: look,
-            referenceSize: CGSize(width: image.size.width, height: image.size.height)
+            referenceSize: CGSize(width: image.size.width, height: image.size.height),
+            personCount: prominentPersonCount(
+                bodies: bodyRequest.results ?? [],
+                upperBodies: upperRequest.results ?? [],
+                faces: faceRectRequest.results ?? []
+            )
         )
     }
 
     // MARK: - Private
+
+    /// How many people the photo is *of*: the largest count across body,
+    /// upper-body and face detections, each counting only boxes at least 40%
+    /// as tall as the biggest one, so small background figures don't turn a
+    /// solo shot into a group.
+    private func prominentPersonCount(
+        bodies: [VNHumanObservation],
+        upperBodies: [VNHumanObservation],
+        faces: [VNFaceObservation]
+    ) -> Int {
+        func prominent(_ heights: [CGFloat]) -> Int {
+            guard let tallest = heights.max(), tallest > 0 else { return 0 }
+            return heights.filter { $0 >= tallest * 0.4 }.count
+        }
+        let counts = [
+            prominent(bodies.map(\.boundingBox.height)),
+            prominent(upperBodies.map(\.boundingBox.height)),
+            prominent(faces.map(\.boundingBox.height)),
+        ]
+        return max(counts.max() ?? 1, 1)
+    }
 
     private struct NormBox {
         let top, left, width, height: CGFloat
