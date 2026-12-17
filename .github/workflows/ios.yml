@@ -2,7 +2,7 @@ name: FrameShift iOS
 on:
   push:
     branches: [main, fix/reference-scan]
-    paths: ['Frameshift/**', 'ci/**', '.github/workflows/ios.yml']
+    paths: ['Frameshift/**', 'ci/**', 'fastlane/**', '.github/workflows/ios.yml']
   workflow_dispatch:
     inputs:
       release:
@@ -25,7 +25,7 @@ env:
   SCHEME: FrameShift
 jobs:
   test:
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +41,7 @@ jobs:
   testflight:
     if: github.event_name == 'workflow_dispatch' && inputs.release && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/fix/reference-scan')
     needs: test
-    runs-on: macos-26
+    runs-on: macos-latest
     environment: testflight
     timeout-minutes: 90
     concurrency: frameshift-testflight
