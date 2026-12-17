@@ -24,12 +24,12 @@ platform :ios do
     profiles = {}
     project = File.join(ENV.fetch("GITHUB_WORKSPACE"), ENV.fetch("PROJECT"))
     { "FrameShift" => app, "FrameShiftControls" => "#{app}.controls" }.each do |target, bundle|
-      path = get_provisioning_profile(
+      get_provisioning_profile(
         api_key: key, app_identifier: bundle, team_id: team,
         output_path: dir, filename: "#{target}.mobileprovision",
         provisioning_name: "FrameShift CI #{target}", ignore_profiles_with_different_name: true
       )
-      profile = FastlaneCore::ProvisioningProfile.parse(path)
+      profile = FastlaneCore::ProvisioningProfile.parse(lane_context[SharedValues::SIGH_PROFILE_PATH])
       profiles[bundle] = profile.fetch("Name")
       update_code_signing_settings(
         path: project, targets: [target], build_configurations: ["Release"],
