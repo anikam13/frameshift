@@ -1,0 +1,1 @@
+Test camera launch, reference selection, and photo capture.
