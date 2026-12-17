@@ -22,6 +22,8 @@ struct CameraView: View {
     // Hold the reference thumbnail to peek until the finger lifts.
     @State private var showReferencePeek = false
     @State private var peekArmTask: Task<Void, Never>?
+    @State private var preparingVideo = false
+    @State private var recordingVideo = false
     @State private var isSessionPresented = false
     @AppStorage(FirstUseTour.cameraDoneKey) private var cameraTourDone = false
     @State private var cameraTourStep: Int?
@@ -107,6 +109,16 @@ struct CameraView: View {
             }
             .onChange(of: appState.activeReference?.spec) { _, _ in
                 vm.updateActiveSpec(activeSpec)
+            }
+            .disabled(preparingVideo)
+            .fullScreenCover(isPresented: $recordingVideo, onDismiss: {
+                vm.camera.returnFromRecorder()
+            }) {
+                VideoRecorder(front: vm.isFrontCamera) { message in
+                    recordingVideo = false
+                    if let message { appState.showTransientNotice(message) }
+                }
+                .ignoresSafeArea()
             }
             .sheet(isPresented: $isSessionPresented) {
                 SessionGalleryView()
@@ -732,10 +744,41 @@ struct CameraView: View {
             .opacity(cameraUsable ? 1 : 0)
             .disabled(!cameraUsable)
         }
-        .padding(.horizontal, 30)
+        .overlay { videoButton.offset(x: 65) }
+        .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 20)
         .frame(height: 108)
+    }
+
+    private var videoButton: some View {
+        Button {
+            guard VideoRecorder.available else {
+                appState.showTransientNotice("Video recording is unavailable on this device")
+                return
+            }
+            preparingVideo = true
+            Task {
+                await vm.camera.handOffToRecorder()
+                preparingVideo = false
+                guard isCameraMode, scenePhase == .active else {
+                    vm.camera.returnFromRecorder()
+                    return
+                }
+                recordingVideo = true
+            }
+        } label: {
+            Image(systemName: "video.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.red)
+                .frame(width: 36, height: 36)
+                .background(Color.cameraControl, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Record video")
+        .disabled(vm.cameraAuthorizationState != .authorized || vm.isBursting)
     }
 
     /// Most recent capture with the session's saved-photo count badge.

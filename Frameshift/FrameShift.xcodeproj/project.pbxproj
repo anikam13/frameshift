@@ -502,8 +502,9 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "FrameShift uses the microphone to record sound in your videos.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "FrameShift needs camera access to help you recreate reference shots.";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "FrameShift saves your photos to your camera roll.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "FrameShift saves your photos and videos to your camera roll.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "FrameShift needs this access only to delete photos you took with FrameShift when you choose Delete. It never reads the rest of your library.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -538,8 +539,9 @@
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "FrameShift uses the microphone to record sound in your videos.";
 				INFOPLIST_KEY_NSCameraUsageDescription = "FrameShift needs camera access to help you recreate reference shots.";
-				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "FrameShift saves your photos to your camera roll.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "FrameShift saves your photos and videos to your camera roll.";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "FrameShift needs this access only to delete photos you took with FrameShift when you choose Delete. It never reads the rest of your library.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

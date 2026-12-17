@@ -29,6 +29,22 @@ final class FrameShiftUITests: XCTestCase {
     }
 
     @MainActor
+    func testVideoControlFitsBetweenShutterAndFlip() {
+        let app = launch(session: true)
+        let resume = app.buttons["Resume Camera"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        resume.tap()
+        let video = app.buttons["Record video"]
+        XCTAssertTrue(video.waitForExistence(timeout: 5))
+        let shutter = element(app, "Shutter")
+        let flip = app.buttons["Switch camera"]
+        XCTAssertGreaterThanOrEqual(video.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(video.frame.minX, shutter.frame.maxX)
+        XCTAssertLessThanOrEqual(video.frame.maxX, flip.frame.minX)
+        XCTAssertEqual(shutter.frame.midX, app.frame.midX, accuracy: 1)
+    }
+
+    @MainActor
     func testSwipeDownFromSessionReturnsToCamera() {
         let app = launch(session: true)
         let resume = app.buttons["Resume Camera"]

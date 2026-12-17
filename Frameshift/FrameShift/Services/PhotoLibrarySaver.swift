@@ -26,7 +26,22 @@ nonisolated struct PhotoLibrarySaver {
     /// The placeholder's id is assigned inside the change block.
     private final class AssetIDBox: @unchecked Sendable { var id: String? }
 
-    static func save(_ image: UIImage) async -> SaveResult {
+    static func saveVideo(_ url: URL) async -> SaveResult {
+        guard await canAdd() else { return .deniedOrRestricted }
+        let box = AssetIDBox()
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .video, fileURL: url, options: nil)
+                box.id = request.placeholderForCreatedAsset?.localIdentifier
+            }
+            return .saved(assetID: box.id)
+        } catch {
+            return .failed
+        }
+    }
+
+    private static func canAdd() async -> Bool {
         let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         let resolved: PHAuthorizationStatus
         if status == .notDetermined {
@@ -34,9 +49,11 @@ nonisolated struct PhotoLibrarySaver {
         } else {
             resolved = status
         }
-        guard resolved == .authorized || resolved == .limited else {
-            return .deniedOrRestricted
-        }
+        return resolved == .authorized || resolved == .limited
+    }
+
+    static func save(_ image: UIImage) async -> SaveResult {
+        guard await canAdd() else { return .deniedOrRestricted }
         let box = AssetIDBox()
         do {
             try await PHPhotoLibrary.shared().performChanges {

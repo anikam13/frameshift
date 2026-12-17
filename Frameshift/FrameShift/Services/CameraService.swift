@@ -15,6 +15,29 @@ class CameraService: NSObject, ObservableObject {
     private let photoProcessingQueue = DispatchQueue(label: "frameshift.photo-processing", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "frameshift.video", qos: .userInitiated)
 
+    // Access only on sessionQueue, including interruption recovery.
+    private var recorderOwnsCamera = false
+
+    func handOffToRecorder() async {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                self.recorderOwnsCamera = true
+                if self.session.isRunning { self.session.stopRunning() }
+                continuation.resume()
+            }
+        }
+        isRunning = false
+    }
+
+    func returnFromRecorder() {
+        sessionQueue.async {
+            self.recorderOwnsCamera = false
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+            if !self.session.isRunning { self.session.startRunning() }
+            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+        }
+    }
+
     private var videoInput: AVCaptureDeviceInput?
     private var currentPosition: AVCaptureDevice.Position = .back
     /// In-flight captures keyed by their AVCapturePhotoSettings uniqueID, so
@@ -117,7 +140,7 @@ class CameraService: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
-                guard !self.session.isRunning else { return }
+                guard !self.recorderOwnsCamera, !self.session.isRunning else { return }
                 self.session.startRunning()
                 DispatchQueue.main.async { self.isRunning = self.session.isRunning }
             }
@@ -125,7 +148,7 @@ class CameraService: NSObject, ObservableObject {
     }
 
     private func setupSession() {
-        guard !session.isRunning else { return }
+        guard !recorderOwnsCamera, !session.isRunning else { return }
 
         resolveBackDevice()
         let ultraWideAvailable = hasUltraWide

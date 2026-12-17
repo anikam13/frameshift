@@ -19,7 +19,7 @@ struct PrivacyPolicyView: View {
         ),
         Section(
             title: "Camera Access",
-            body: "FrameShift requests camera access to show the live viewfinder and to capture photos when you tap the shutter. Camera frames are analyzed on-device to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo."
+            body: "FrameShift requests camera access to show the live viewfinder and to capture photos and videos. The video recorder requests microphone access for sound. Videos you choose to keep are saved to Apple Photos. Camera frames are analyzed on-device to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo or video."
         ),
         Section(
             title: "Photo Library Access",
