@@ -44,6 +44,7 @@ struct SessionGalleryView: View {
         // Text scales with Dynamic Type up to the largest standard size;
         // fixed-height controls would clip at accessibility sizes (D-32).
         screen.dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .interactiveDismissDisabled(isSelecting || isAdding)
     }
 
     private var screen: some View {
@@ -79,6 +80,7 @@ struct SessionGalleryView: View {
                     .simultaneousGesture(dragSelect, including: isSelecting ? .all : .subviews)
                     .padding(.bottom, 24)
                 }
+                .accessibilityIdentifier("sessionGalleryGrid")
                 .scrollDisabled(dragAnchor != nil)
             }
         }

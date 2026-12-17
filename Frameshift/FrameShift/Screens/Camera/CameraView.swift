@@ -108,9 +108,12 @@ struct CameraView: View {
             .onChange(of: appState.activeReference?.spec) { _, _ in
                 vm.updateActiveSpec(activeSpec)
             }
-            .fullScreenCover(isPresented: $isSessionPresented) {
+            .sheet(isPresented: $isSessionPresented) {
                 SessionGalleryView()
                     .environmentObject(appState)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
             }
             .onChange(of: appState.lastConfirmedShotID) { _, new in
                 guard new == appState.sessionShots.first?.id else { return }

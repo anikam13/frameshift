@@ -29,6 +29,29 @@ final class FrameShiftUITests: XCTestCase {
     }
 
     @MainActor
+    func testSwipeDownFromSessionReturnsToCamera() {
+        let app = launch(session: true)
+        let resume = app.buttons["Resume Camera"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        resume.tap()
+        let thumbnail = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Photos from this session")
+        ).firstMatch
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
+        thumbnail.tap()
+        let select = app.buttons["Select"]
+        XCTAssertTrue(select.waitForExistence(timeout: 5))
+        select.tap()
+        let grid = app.scrollViews["sessionGalleryGrid"]
+        grid.swipeDown()
+        XCTAssertTrue(app.buttons["Cancel"].exists)
+        app.buttons["Cancel"].tap()
+        grid.swipeDown()
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Back to Camera"].exists)
+    }
+
+    @MainActor
     func testLaunchesToGalleryHome() throws {
         let app = launch()
         XCTAssertTrue(app.staticTexts["FrameShift"].waitForExistence(timeout: 5))
