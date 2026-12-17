@@ -78,7 +78,7 @@ nonisolated struct PhotoLibrarySaver {
         guard status == .authorized || status == .limited else {
             return .deniedOrRestricted
         }
-        nonisolated(unsafe) let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         // Already removed in the Photos app — nothing left to delete there.
         guard assets.count > 0 else { return .deleted }
         do {

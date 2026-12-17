@@ -5,6 +5,15 @@ import Testing
 private final class RecorderFixtureBundle {}
 
 struct VideoRecorderTests {
+    @Test func stoppingBeforeFirstFrameDoesNotSaveAnEmptyMovie() async throws {
+        let prepared = ClipWriter(wide: false, front: false, started: {}, failed: {})
+        let writer = try #require(prepared)
+        let output: URL? = await withCheckedContinuation { continuation in
+            writer.finish { continuation.resume(returning: $0) }
+        }
+        #expect(output == nil)
+    }
+
     @Test(arguments: [false, true])
     func writesPortraitMovieWithSound(wide: Bool) async throws {
         let bundle = Bundle(for: RecorderFixtureBundle.self)
@@ -22,7 +31,8 @@ struct VideoRecorderTests {
         reader.add(video)
         reader.add(audio)
         try #require(reader.startReading())
-        let writer = try #require(ClipWriter(wide: wide, front: wide, started: {}, failed: {}))
+        let prepared = ClipWriter(wide: wide, front: wide, started: {}, failed: {})
+        let writer = try #require(prepared)
         while let frame = video.copyNextSampleBuffer() {
             writer.append(frame, isVideo: true)
             for _ in 0..<3 {

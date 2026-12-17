@@ -19,7 +19,9 @@ final class FrameShiftUITests: XCTestCase {
             "-frameshift.tour.camera.done", done,
             "-frameshift.welcome.done", "YES",
         ]
-        if session { app.launchArguments.append("-preview-seed-session") }
+        if session {
+            app.launchArguments += ["-preview-seed-session", "-frameshift.simCamera", "SampleRefBeachWalk"]
+        }
         app.launch()
         return app
     }

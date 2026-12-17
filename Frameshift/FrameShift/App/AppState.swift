@@ -26,7 +26,7 @@ final class CaptureBackgroundTime {
     private var token: UIBackgroundTaskIdentifier = .invalid
 
     init() {
-        token = UIApplication.shared.beginBackgroundTask(withName: "Save photo") { [weak self] in
+        token = UIApplication.shared.beginBackgroundTask(withName: "Save capture") { [weak self] in
             self?.finish()
         }
     }
@@ -349,6 +349,11 @@ class AppState: ObservableObject {
     private func syncSessionIDs() {
         let existing = Set(capturedShots.map(\.id))
         sessionShotIDs.removeAll { !existing.contains($0) }
+        pendingFailures.removeAll { !existing.contains($0) }
+        if let id = failedSaveShotID, !existing.contains(id) {
+            failedSaveShotID = nil
+            presentNextFailure()
+        }
         persistSessionManifest()
     }
 
@@ -792,12 +797,12 @@ class AppState: ObservableObject {
         saveTasks[id] = Task {
             let result = await save(image)
             await restore.value
-            savingIDs.remove(id)
+            // Wait for the full-resolution copy before offering retry or discard.
             switch result {
-            case .saved(let assetID): noteSessionSaved(id: id, photosAssetID: assetID)
-            case .deniedOrRestricted: notePhotoLibraryDenied()
-            case .failed: failedSaveShotID = id
+            case .saved: break
+            case .failed, .deniedOrRestricted: await write.value
             }
+            completePhotoSave(id: id, result: result)
             let snapshot = manifestWrite
             await write.value
             await snapshot?.value
@@ -812,21 +817,44 @@ class AppState: ObservableObject {
         await saveTasks[id]?.value
     }
 
-    /// A capture whose Photos save failed; the camera asks Try Again /
-    /// Discard Photo (Paper "Photo save failed").
-    @Published var failedSaveShotID: UUID?
+    // Several photos can finish together during a burst. Present one failure
+    // at a time and keep unconfirmed shots out of the saved count and manifest.
+    @Published private(set) var failedSaveShotID: UUID?
+    private var pendingFailures: [UUID] = []
 
-    func retryFailedSave() {
+    private func completePhotoSave(id: UUID, result: PhotoLibrarySaver.SaveResult) {
+        savingIDs.remove(id)
+        switch result {
+        case .saved(let assetID):
+            dismissPhotoLibraryDeniedNotice()
+            noteSessionSaved(id: id, photosAssetID: assetID)
+        case .deniedOrRestricted, .failed:
+            if case .deniedOrRestricted = result { notePhotoLibraryDenied() }
+            pendingFailures.append(id)
+            presentNextFailure()
+        }
+    }
+
+    private func presentNextFailure() {
+        guard failedSaveShotID == nil, !pendingFailures.isEmpty else { return }
+        failedSaveShotID = pendingFailures.removeFirst()
+    }
+
+    func retryFailedSave(save: @escaping (UIImage) async -> PhotoLibrarySaver.SaveResult = PhotoLibrarySaver.save) {
         guard let id = failedSaveShotID else { return }
         failedSaveShotID = nil
-        Task {
-            guard let image = await loadFullShot(id: id) ?? capturedShots.first(where: { $0.id == id })?.image
-            else { return }
-            switch await PhotoLibrarySaver.save(image) {
-            case .saved(let assetID): noteSessionSaved(id: id, photosAssetID: assetID)
-            case .deniedOrRestricted: notePhotoLibraryDenied()
-            case .failed:             failedSaveShotID = id
+        savingIDs.insert(id)
+        let background = CaptureBackgroundTime()
+        saveTasks[id] = Task {
+            defer {
+                saveTasks[id] = nil
+                background.finish()
+                presentNextFailure()
             }
+            let image = await loadFullShot(id: id) ?? capturedShots.first(where: { $0.id == id })?.image
+            guard let image else { savingIDs.remove(id); return }
+            completePhotoSave(id: id, result: await save(image))
+            await manifestWrite?.value
         }
     }
 
@@ -834,6 +862,7 @@ class AppState: ObservableObject {
         guard let id = failedSaveShotID else { return }
         failedSaveShotID = nil
         removeCapturedShot(id: id)
+        Task { presentNextFailure() }
     }
 
     /// Re-runs Vision for a reference ("Couldn't prepare reference" → Try Again).

@@ -123,17 +123,27 @@ final class VideoRecorder: ObservableObject {
                 phase = .idle
                 return
             }
-            guard let writer = ClipWriter(wide: wide, front: front, started: {
+            // Encoder setup can block. Keep the camera controls responsive.
+            let started: @Sendable () -> Void = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.attempt == id, self.phase == .preparing else { return }
                     self.phase = .recording(Date())
                 }
-            }, failed: {
+            }
+            let failed: @Sendable () -> Void = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.attempt == id else { return }
                     self.stop()
                 }
-            }) else {
+            }
+            let prepared = await Task.detached(priority: .userInitiated) {
+                ClipWriter(wide: wide, front: front, started: started, failed: failed)
+            }.value
+            guard !Task.isCancelled, attempt == id else {
+                prepared?.finish { _ in }
+                return
+            }
+            guard let writer = prepared else {
                 state.showTransientNotice("Couldn’t start video recording")
                 phase = .idle
                 return

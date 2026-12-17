@@ -7,7 +7,10 @@ for name in ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY DISTRIBUTION_P12 P12_PASSWO
     exit 1
   fi
 done
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || exit 1
+if [[ "${VERSION:-}" != 1.5 || "${GITHUB_REF:-}" != refs/heads/fix/reference-scan ]]; then
+  echo "::error::This release requires fix/reference-scan and version 1.5"
+  exit 1
+fi
 export SIGN_DIR
 SIGN_DIR=$(mktemp -d "$RUNNER_TEMP/frameshift.XXXXXX")
 trap 'rm -rf "$SIGN_DIR"' EXIT

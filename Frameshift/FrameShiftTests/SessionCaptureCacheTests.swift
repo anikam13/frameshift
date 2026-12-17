@@ -117,4 +117,30 @@ struct SessionCaptureCacheTests {
         #expect(state.savingIDs.isEmpty)
         #expect(cache.loadFullImage(id: id) != nil)
     }
+
+    @MainActor @Test func deniedAndFailedSavesCanBothBeRecovered() async throws {
+        let cache = SessionCaptureCache()
+        cache.removeAll()
+        defer { cache.removeAll() }
+        let state = AppState()
+        let image = try #require(UIImage(data: jpeg()))
+        let first = state.insertCapturedShot(display: image, full: image, referenceID: nil,
+                                             burstID: nil) { _ in .deniedOrRestricted }
+        let second = state.insertCapturedShot(display: image, full: image, referenceID: nil,
+                                              burstID: nil) { _ in .failed }
+        await state.waitForSave(id: first)
+        await state.waitForSave(id: second)
+        #expect(state.photoLibraryDeniedNoticeVisible)
+        #expect(state.sessionSavedCount == 0)
+        for _ in 0..<2 {
+            let id = try #require(state.failedSaveShotID)
+            state.retryFailedSave { _ in .saved(assetID: id.uuidString) }
+            #expect(state.savingIDs.contains(id))
+            await state.waitForSave(id: id)
+        }
+        #expect(state.failedSaveShotID == nil)
+        #expect(!state.photoLibraryDeniedNoticeVisible)
+        #expect(Set(state.sessionShotIDs) == [first, second])
+        #expect(cache.restoreOpenSession(limit: 1800)?.shots.count == 2)
+    }
 }

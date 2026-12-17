@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Combine
 import PhotosUI
 
 /// The camera (Paper page "01 · Camera foundation"). Dark Apple-native chrome:
@@ -111,7 +112,9 @@ struct CameraView: View {
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: AVCaptureSession.wasInterruptedNotification, object: vm.camera.session
-            )) { _ in recorder.stop() }
+            ).merge(with: NotificationCenter.default.publisher(
+                for: AVCaptureSession.runtimeErrorNotification, object: vm.camera.session
+            )).receive(on: DispatchQueue.main)) { _ in recorder.stop() }
             .alert("Video couldn’t be saved", isPresented: Binding(
                 get: { recorder.failedURL != nil }, set: { _ in }
             )) {
@@ -142,7 +145,7 @@ struct CameraView: View {
                 Button("Try Again") { appState.retryFailedSave() }
                 Button("Discard Photo", role: .destructive) { appState.discardFailedSave() }
             } message: {
-                Text("This photo hasn’t been saved to Photos.")
+                Text("This photo hasn’t been saved. Check Photos access in Settings and available storage, then try again.")
             }
             .sheet(isPresented: $isPickerPresented) {
                 ReferencePickerSheet(detent: $pickerDetent)

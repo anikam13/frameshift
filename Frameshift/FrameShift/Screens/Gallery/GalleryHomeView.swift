@@ -65,7 +65,7 @@ struct GalleryHomeView: View {
                 .filter(filter.matches)
                 .filter { photo in
                     guard let subject else { return true }
-                    return photo.bundledAssetName.flatMap(CuratedCatalog.subject(for:)) == subject
+                    return photo.bundledAssetName.flatMap { CuratedCatalog.subject(for: $0) } == subject
                 }
         case .yours:   return appState.importedReferences
         }

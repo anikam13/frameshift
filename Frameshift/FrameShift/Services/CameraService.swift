@@ -87,6 +87,8 @@ class CameraService: NSObject, ObservableObject {
     private var displayZoom: CGFloat = 1
     private var subjectAreaObserver: NSObjectProtocol?
     private var interruptionEndedObserver: NSObjectProtocol?
+    private var wantsRunning = false  // sessionQueue only
+    private var permissionRequest: Task<Void, Never>?
 
     /// Set by ViewfinderView. The preview aspect-fills the screen, so it shows only part of
     /// the 4:3 sensor frame; captures are cropped to this layer's visible region so the saved
@@ -100,7 +102,7 @@ class CameraService: NSObject, ObservableObject {
     }
 
     /// Called on videoQueue for live coaching when QR scanning is off.
-    nonisolated(unsafe) private let frameHandler = OSAllocatedUnfairLock<((CVPixelBuffer) -> Void)?>(uncheckedState: nil)
+    private let frameHandler = OSAllocatedUnfairLock<((CVPixelBuffer) -> Void)?>(uncheckedState: nil)
     var onVideoFrame: ((CVPixelBuffer) -> Void)? {
         get { frameHandler.withLockUnchecked { $0 } }
         set { frameHandler.withLockUnchecked { $0 = newValue } }
@@ -141,6 +143,7 @@ class CameraService: NSObject, ObservableObject {
             return
         }
         #endif
+        permissionRequest?.cancel()
         observeInterruptions()
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
@@ -158,13 +161,18 @@ class CameraService: NSObject, ObservableObject {
             authorizationState = .denied
             return
         }
-        Task {
+        permissionRequest = Task {
             if status == .notDetermined {
                 let granted = await AVCaptureDevice.requestAccess(for: .video)
-                await MainActor.run { self.authorizationState = granted ? .authorized : .denied }
+                guard !Task.isCancelled else { return }
+                self.authorizationState = granted ? .authorized : .denied
                 guard granted else { return }
             }
-            sessionQueue.async { self.setupSession() }
+            guard !Task.isCancelled else { return }
+            sessionQueue.async {
+                self.wantsRunning = true
+                self.setupSession()
+            }
         }
     }
 
@@ -178,7 +186,7 @@ class CameraService: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
-                guard !self.session.isRunning else { return }
+                guard self.wantsRunning, !self.session.isRunning else { return }
                 self.session.startRunning()
                 DispatchQueue.main.async { self.isRunning = self.session.isRunning }
             }
@@ -188,6 +196,12 @@ class CameraService: NSObject, ObservableObject {
     private func setupSession() {
         guard !session.isRunning else { return }
 
+        // A foreground restart must preserve the current lens and zoom.
+        if videoInput != nil {
+            session.startRunning()
+            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            return
+        }
         resolveBackDevice()
         let ultraWideAvailable = hasUltraWide
 
@@ -254,9 +268,14 @@ class CameraService: NSObject, ObservableObject {
             return
         }
         #endif
-        guard session.isRunning else { return }
+        permissionRequest?.cancel()
+        if let interruptionEndedObserver {
+            NotificationCenter.default.removeObserver(interruptionEndedObserver)
+            self.interruptionEndedObserver = nil
+        }
         sessionQueue.async {
-            self.session.stopRunning()
+            self.wantsRunning = false
+            if self.session.isRunning { self.session.stopRunning() }
             DispatchQueue.main.async { self.isRunning = false }
         }
     }

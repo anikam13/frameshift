@@ -14,7 +14,7 @@ on:
         type: string
         required: false
       version:
-        description: Marketing version
+        description: Marketing version (1.5)
         type: string
         default: '1.5'
         required: true
@@ -25,8 +25,8 @@ env:
   SCHEME: FrameShift
 jobs:
   test:
-    runs-on: macos-latest
-    timeout-minutes: 35
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,12 +34,15 @@ jobs:
       - name: Run unit tests and compile the release configuration
         run: |
           set -euo pipefail
+          bash -n ci/testflight.sh
+          bash -n ci/verify-signing.sh
+          ruby -c fastlane/Fastfile
           xcodebuild -version
           device=$(xcrun simctl list devices available -j | python3 ci/simulator.py)
           xcodebuild -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$device" -only-testing:FrameShiftTests test
           xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
   testflight:
-    if: github.event_name == 'workflow_dispatch' && inputs.release && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/fix/reference-scan')
+    if: github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/fix/reference-scan'
     needs: test
     runs-on: macos-latest
     environment: testflight
