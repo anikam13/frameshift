@@ -19,6 +19,25 @@ private actor VisionWorkQueue {
     }
 }
 
+/// Give an accepted shutter press time to finish if the phone locks again.
+/// iOS can expire this allowance, so ending it must be idempotent.
+@MainActor
+final class CaptureBackgroundTime {
+    private var token: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        token = UIApplication.shared.beginBackgroundTask(withName: "Save photo") { [weak self] in
+            self?.finish()
+        }
+    }
+
+    func finish() {
+        guard token != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(token)
+        token = .invalid
+    }
+}
+
 @MainActor
 class AppState: ObservableObject {
 
@@ -232,21 +251,26 @@ class AppState: ObservableObject {
     /// A session ends after `sessionInactivityLimit` without a capture;
     /// switching references never resets it.
     @Published private(set) var sessionShotIDs: [UUID] = []
+    @Published private(set) var lastConfirmedShotID: UUID?
+    @Published private(set) var savingIDs: Set<UUID> = []
+    private var saveTasks: [UUID: Task<Void, Never>] = [:]
+    private var cacheWrites: [UUID: Task<Void, Never>] = [:]
+    private var manifestWrite: Task<Void, Never>?
+    private var sessionRestore: Task<Void, Never>?
     private var lastSessionCaptureAt: Date?
     /// Provisional — the UX spec leaves the exact threshold open.
     static let sessionInactivityLimit: TimeInterval = 30 * 60
 
     var sessionSavedCount: Int { sessionShotIDs.count }
 
-    /// Ends a stale session before a new capture lands in it.
-    /// Shots confirmed saved to Photos in the current session, newest first.
+    /// Display a capture as soon as its preview exists. Only confirmed
+    /// Photos writes count toward the badge and the on-disk manifest.
     var sessionShots: [CapturedPhoto] {
-        if let last = lastSessionCaptureAt,
-           Date().timeIntervalSince(last) > Self.sessionInactivityLimit {
-            return []
-        }
-        let ids = Set(sessionShotIDs)
-        return capturedShots.filter { ids.contains($0.id) }
+        let stale = lastSessionCaptureAt.map {
+            Date().timeIntervalSince($0) > Self.sessionInactivityLimit
+        } ?? false
+        let visible = stale ? savingIDs : savingIDs.union(sessionShotIDs)
+        return capturedShots.filter { visible.contains($0.id) }
     }
 
     /// Ends a stale session when the camera or session gallery appears, so an
@@ -306,7 +330,10 @@ class AppState: ObservableObject {
         } else {
             manifest = nil
         }
-        Task.detached(priority: .utility) { [captureCache] in
+        // Preserve snapshot order even when multiple Photos callbacks arrive together.
+        let previous = manifestWrite
+        manifestWrite = Task.detached(priority: .utility) { [captureCache] in
+            await previous?.value
             captureCache.saveManifest(manifest)
         }
     }
@@ -331,6 +358,7 @@ class AppState: ObservableObject {
         }
         rollSessionIfStale()
         lastSessionCaptureAt = Date()
+        lastConfirmedShotID = id
         sessionShotIDs.insert(id, at: 0)
         persistSessionManifest()
     }
@@ -729,61 +757,59 @@ class AppState: ObservableObject {
 
     // MARK: Captured shots
 
-    /// Single-shot path: downsamples off-main so a full-res capture never freezes the viewfinder / gallery on insert.
-    func addCapturedShot(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil) {
+    func addCapturedShot(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil,
+                         capturedAt: Date, background: CaptureBackgroundTime) {
         let maxSize = UIImage.displayMaxPixelSize
-        Task.detached(priority: .userInitiated) {
-            let display = image.downsampled(maxPixelSize: maxSize)
-            await MainActor.run {
-                _ = self.insertCapturedShot(
-                    display: display, full: image,
-                    referenceID: referenceID, burstID: burstID
-                )
-            }
+        Task {
+            let display = await Task.detached(priority: .userInitiated) {
+                image.downsampled(maxPixelSize: maxSize)
+            }.value
+            insertCapturedShot(display: display, full: image, referenceID: referenceID,
+                               burstID: burstID, capturedAt: capturedAt, background: background)
         }
     }
 
-    /// Like `addCapturedShot` but returns the new id after the insert lands.
-    func addCapturedShotAsync(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil) async -> UUID {
-        let maxSize = UIImage.displayMaxPixelSize
-        let display = await Task.detached(priority: .userInitiated) {
-            image.downsampled(maxPixelSize: maxSize)
-        }.value
-        return insertCapturedShot(
-            display: display, full: image,
-            referenceID: referenceID, burstID: burstID
-        )
-    }
-
-    /// Burst-path variant: the caller downsamples off the main actor first —
-    /// shots land up to 10/s during a burst, and downsampling each one here
-    /// would freeze the viewfinder for the whole hold.
     @discardableResult
-    func insertCapturedShot(display: UIImage, full image: UIImage, referenceID: UUID?, burstID: UUID?) -> UUID {
+    func insertCapturedShot(display: UIImage, full image: UIImage, referenceID: UUID?, burstID: UUID?,
+                            capturedAt: Date = Date(), background: CaptureBackgroundTime? = nil,
+                            save: @escaping (UIImage) async -> PhotoLibrarySaver.SaveResult = PhotoLibrarySaver.save) -> UUID {
         rollSessionIfStale()
-        let shot = CapturedPhoto(image: display, referenceID: referenceID, burstID: burstID)
-        capturedShots.insert(shot, at: 0)
+        let shot = CapturedPhoto(id: UUID(), image: display, capturedAt: capturedAt,
+                                 referenceID: referenceID, burstID: burstID, isBurstBest: false)
+        let id = shot.id
+        let index = capturedShots.firstIndex { $0.capturedAt <= capturedAt } ?? capturedShots.endIndex
+        capturedShots.insert(shot, at: index)
+        savingIDs.insert(id)
 
-        // Temporary full-size copy for share / Add to References / retry;
-        // a failure here only costs full resolution, so it stays silent.
-        Task.detached(priority: .utility) { [captureCache] in
+        // Restore prunes orphan files. Never let it prune a fresh capture.
+        let restore = startSessionRestore()
+        let write = Task.detached(priority: .utility) { [captureCache] in
             guard let data = image.jpegData(compressionQuality: 0.92) else { return }
-            captureCache.saveImageData(data, id: shot.id)
+            await restore.value
+            _ = captureCache.saveImageData(data, id: id)
         }
-
-        Task.detached(priority: .utility) {
-            let result = await PhotoLibrarySaver.save(image)
-            await MainActor.run {
-                switch result {
-                // Only a confirmed Photos save counts toward the session —
-                // a failed save must not read as saved.
-                case .saved(let assetID): self.noteSessionSaved(id: shot.id, photosAssetID: assetID)
-                case .deniedOrRestricted: self.notePhotoLibraryDenied()
-                case .failed:             self.failedSaveShotID = shot.id
-                }
+        cacheWrites[id] = write
+        saveTasks[id] = Task {
+            let result = await save(image)
+            await restore.value
+            savingIDs.remove(id)
+            switch result {
+            case .saved(let assetID): noteSessionSaved(id: id, photosAssetID: assetID)
+            case .deniedOrRestricted: notePhotoLibraryDenied()
+            case .failed: failedSaveShotID = id
             }
+            let snapshot = manifestWrite
+            await write.value
+            await snapshot?.value
+            cacheWrites[id] = nil
+            saveTasks[id] = nil
+            background?.finish()
         }
-        return shot.id
+        return id
+    }
+
+    func waitForSave(id: UUID) async {
+        await saveTasks[id]?.value
     }
 
     /// A capture whose Photos save failed; the camera asks Try Again /
@@ -831,6 +857,8 @@ class AppState: ObservableObject {
     /// never landed have no asset and are only removed from the session.
     func deleteCapturedShots(ids: [UUID]) async -> CaptureDeleteOutcome {
         let wanted = Set(ids)
+        // A pending asset has no Photos identifier yet. Wait before deleting.
+        for id in wanted { await waitForSave(id: id) }
         let shots = capturedShots.filter { wanted.contains($0.id) }
         guard !shots.isEmpty else { return .deleted(0) }
         switch await PhotoLibrarySaver.deleteAssets(localIdentifiers: shots.compactMap(\.photosAssetID)) {
@@ -874,7 +902,8 @@ class AppState: ObservableObject {
     /// Full-resolution capture from the session cache (memory holds
     /// display-sized bitmaps). Nil once the session's cache is gone.
     func loadFullShot(id: UUID) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) { [captureCache] in
+        await cacheWrites[id]?.value
+        return await Task.detached(priority: .userInitiated) { [captureCache] in
             captureCache.loadFullImage(id: id)
         }.value
     }
@@ -883,12 +912,24 @@ class AppState: ObservableObject {
     /// the app (last capture within `sessionInactivityLimit`); otherwise
     /// clears the cache. Also removes stores from pre-redesign builds.
     func restoreSessionFromPreviousLaunch() async {
+        await startSessionRestore().value
+    }
+
+    private func startSessionRestore() -> Task<Void, Never> {
+        if let sessionRestore { return sessionRestore }
+        let restore = Task { await self.loadPreviousSession() }
+        sessionRestore = restore
+        return restore
+    }
+
+    private func loadPreviousSession() async {
         let limit = Self.sessionInactivityLimit
         let restored = await Task.detached(priority: .utility) { [captureCache] in
             captureCache.restoreOpenSession(limit: limit)
         }.value
-        guard let restored, capturedShots.isEmpty else { return }
-        capturedShots = restored.shots.map {
+        guard let restored else { return }
+        let existing = Set(capturedShots.map(\.id))
+        let previous = restored.shots.filter { !existing.contains($0.shot.id) }.map {
             CapturedPhoto(
                 id: $0.shot.id, image: $0.image, capturedAt: $0.shot.capturedAt,
                 referenceID: $0.shot.referenceID, burstID: $0.shot.burstID,
@@ -896,8 +937,9 @@ class AppState: ObservableObject {
                 photosAssetID: $0.shot.photosAssetID
             )
         }
-        sessionShotIDs = capturedShots.map(\.id)
-        lastSessionCaptureAt = restored.lastCaptureAt
+        capturedShots.append(contentsOf: previous)
+        sessionShotIDs.append(contentsOf: previous.map(\.id))
+        lastSessionCaptureAt = max(lastSessionCaptureAt ?? .distantPast, restored.lastCaptureAt)
     }
 
     #if DEBUG

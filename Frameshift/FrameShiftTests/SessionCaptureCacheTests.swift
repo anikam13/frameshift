@@ -76,4 +76,45 @@ struct SessionCaptureCacheTests {
         cache.saveImageData(jpeg(), id: UUID())   // orphan file
         #expect(cache.restoreOpenSession(limit: 30 * 60) == nil)
     }
+
+    @MainActor @Test func quickLaunchShowsPendingShotsAndMergesRestoredSession() async throws {
+        let previous = UUID()
+        let cache = writeSession(lastCaptureAt: Date().addingTimeInterval(-60),
+                                 ids: [previous], withImages: [previous])
+        defer { cache.removeAll() }
+        let state = AppState()
+        let image = try #require(UIImage(data: jpeg()))
+        let now = Date()
+        // Simulate callbacks arriving in reverse shutter order.
+        let second = state.insertCapturedShot(display: image, full: image, referenceID: nil,
+                                              burstID: nil, capturedAt: now) { _ in .saved(assetID: "2") }
+        let first = state.insertCapturedShot(display: image, full: image, referenceID: nil,
+                                             burstID: nil, capturedAt: now.addingTimeInterval(-1)) { _ in
+            .saved(assetID: "1")
+        }
+        #expect(state.sessionShots.map(\.id) == [second, first])
+        #expect(state.sessionSavedCount == 0)
+        #expect(state.savingIDs.count == 2)
+        await state.waitForSave(id: first)
+        await state.waitForSave(id: second)
+        #expect(state.savingIDs.isEmpty)
+        #expect(state.sessionSavedCount == 3)
+        let restored = cache.restoreOpenSession(limit: 1800)
+        #expect(restored?.shots.map(\.shot.id) == [second, first, previous])
+    }
+
+    @MainActor @Test func failedPhotoIsNeverCountedAsSaved() async throws {
+        let cache = SessionCaptureCache()
+        cache.removeAll()
+        defer { cache.removeAll() }
+        let state = AppState()
+        let image = try #require(UIImage(data: jpeg()))
+        let id = state.insertCapturedShot(display: image, full: image, referenceID: nil,
+                                          burstID: nil) { _ in .failed }
+        await state.waitForSave(id: id)
+        #expect(state.failedSaveShotID == id)
+        #expect(state.sessionSavedCount == 0)
+        #expect(state.savingIDs.isEmpty)
+        #expect(cache.loadFullImage(id: id) != nil)
+    }
 }

@@ -110,6 +110,8 @@ struct SessionGalleryView: View {
 
     private var subtitle: String {
         let count = shots.count
+        let pending = appState.savingIDs.count
+        if pending > 0 { return "Saving \(pending) to Photos…" }
         return "\(count) photo\(count == 1 ? "" : "s") · Saved to Photos"
     }
 

@@ -526,6 +526,21 @@ nonisolated extension CameraService: AVCapturePhotoCaptureDelegate {
         }
     }
 
+    // Interruption can terminate a request before the processing delegate runs.
+    // Both callbacks claim the same entry on sessionQueue, so only one completes.
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        guard error != nil else { return }
+        let id = resolvedSettings.uniqueID
+        sessionQueue.async {
+            guard let pending = self.pendingCaptures.removeValue(forKey: id) else { return }
+            DispatchQueue.main.async { pending.completion(nil) }
+        }
+    }
+
     /// Crops to the preview-visible region. `rect` is in metadata-output space, which matches
     /// the CGImage's unrotated pixel layout, so it applies directly before EXIF orientation.
     private static func cropped(_ image: UIImage, toNormalizedRect rect: CGRect?) -> UIImage {

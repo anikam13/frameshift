@@ -112,8 +112,8 @@ struct CameraView: View {
                 SessionGalleryView()
                     .environmentObject(appState)
             }
-            .onChange(of: appState.sessionSavedCount) { old, new in
-                guard new > old else { return }
+            .onChange(of: appState.lastConfirmedShotID) { _, new in
+                guard new == appState.sessionShots.first?.id else { return }
                 flashSavedCaption()
             }
             .task(id: cameraTourTrigger) { await startCameraTourIfNeeded() }
@@ -765,7 +765,13 @@ struct CameraView: View {
                 .accessibilityLabel("Photos from this session: \(appState.sessionSavedCount)")
                 // Paper "Capture saved feedback": a quiet caption, no toast.
                 .overlay(alignment: .bottomLeading) {
-                    if showSavedCaption {
+                    if appState.savingIDs.contains(last.id) {
+                        Text("Saving…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .fixedSize()
+                            .offset(y: 24)
+                    } else if showSavedCaption {
                         Text("Saved to Photos")
                             .font(.system(size: 13))
                             .foregroundStyle(.white)
@@ -888,9 +894,12 @@ struct CameraView: View {
 
     private func capture() {
         let referenceAtCapture = appState.activeReference
+        let background = CaptureBackgroundTime()
+        let timestamp = Date()
         vm.capturePhoto { image in
-            guard let image else { return }
-            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id)
+            guard let image else { background.finish(); return }
+            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id,
+                                     capturedAt: timestamp, background: background)
         }
     }
 
@@ -900,19 +909,9 @@ struct CameraView: View {
     private func startBurst() {
         let referenceAtCapture = appState.activeReference
         let burstID = UUID()
-        vm.startBurst { image in
-            // Downsample off the main actor — at burst rate the display-size
-            // render of each full capture would otherwise stall the viewfinder.
-            let maxSize = UIImage.displayMaxPixelSize
-            Task.detached(priority: .userInitiated) {
-                let display = image.downsampled(maxPixelSize: maxSize)
-                await MainActor.run {
-                    _ = appState.insertCapturedShot(
-                        display: display, full: image,
-                        referenceID: referenceAtCapture?.id, burstID: burstID
-                    )
-                }
-            }
+        vm.startBurst { image, timestamp, background in
+            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id, burstID: burstID,
+                                     capturedAt: timestamp, background: background)
         }
     }
 
