@@ -1,0 +1,63 @@
+name: FrameShift iOS
+on:
+  push:
+    branches: [main, fix/reference-scan]
+    paths: ['Frameshift/**', 'ci/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Upload to TestFlight after tests pass
+        type: boolean
+        default: false
+      group:
+        description: Existing external group name (blank for upload only)
+        type: string
+        required: false
+      version:
+        description: Marketing version
+        type: string
+        default: '1.5'
+        required: true
+permissions:
+  contents: read
+env:
+  PROJECT: Frameshift/FrameShift.xcodeproj
+  SCHEME: FrameShift
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run unit tests and compile the release configuration
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          device=$(xcrun simctl list devices available -j | python3 ci/simulator.py)
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$device" -only-testing:FrameShiftTests test
+          xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+  testflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.release && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/fix/reference-scan')
+    needs: test
+    runs-on: macos-26
+    environment: testflight
+    timeout-minutes: 90
+    concurrency: frameshift-testflight
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Fastlane
+        run: brew list fastlane >/dev/null 2>&1 || brew install fastlane
+      - name: Sign and submit
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          DISTRIBUTION_P12: ${{ secrets.DISTRIBUTION_P12 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          VERSION: ${{ inputs.version }}
+          GROUP_NAME: ${{ inputs.group }}
+        run: bash ci/testflight.sh
