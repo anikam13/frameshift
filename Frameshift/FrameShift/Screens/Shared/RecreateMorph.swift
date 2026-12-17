@@ -8,17 +8,15 @@ import SwiftUI
 ///             darkens the rest of the viewfinder. No bounce.
 /// 2. Scan     a light band sweeps down the photo; behind it the background
 ///             is cut away and the person's outline lights up — "reading"
-///             the reference. It repeats
-///             while the camera warms up / zoom ramps / the cutout loads:
-///             at least one pass, at most `maxHold`. The photo + scrim cover
-///             the feed the whole time, so a starting camera is never seen.
+///             the reference once. A late cutout can replace the photo
+///             in the live overlay without delaying the camera.
 /// 3. Lift     background and scrim dissolve; the person stays at full
 ///             strength, glowing, over the now-steady live feed.
 /// 4. Settle   glow fades, the person drops to the overlay's 35% and swaps
 ///             for the real overlay — same pixels, rect and opacity.
 /// No cutout (no person / analysis failed): the photo itself settles.
 /// Reduce Motion: no flight and no moving band — the photo fades in place,
-/// the background fades away and the outline glows, same hold-until-ready.
+/// the background fades away and the outline glows, same camera warm-up limit.
 struct RecreateMorphRequest: Identifiable, Equatable {
     let id = UUID()
     let referenceID: UUID
@@ -36,7 +34,7 @@ enum RecreateMorphTiming {
     /// The first scan pass starts as the flight lands (overlap, not queue).
     static let scanStart = 0.30
     static let scanPass = 0.375
-    /// Give up waiting and reveal anyway (e.g. an import still analyzing).
+    /// Maximum time to wait for camera startup.
     static let maxHold = 2.5
     static let lift = 0.30
     static let settle = 0.30
@@ -46,7 +44,7 @@ struct RecreateMorphView: View {
     let request: RecreateMorphRequest
     /// Read live: the cutout may finish loading mid-scan.
     let cutout: UIImage?
-    /// Camera steady + overlay final.
+    /// Camera steady, independent of background photo analysis.
     let isReady: Bool
     /// Global rect of the viewfinder.
     let viewfinder: CGRect
@@ -190,34 +188,27 @@ struct RecreateMorphView: View {
         }
 
         Task { @MainActor in
-            let began = Date()
+            let deadline = ContinuousClock.now + .seconds(RecreateMorphTiming.maxHold)
             try? await Task.sleep(for: .seconds(RecreateMorphTiming.scanStart))
 
-            // Scan passes until ready (≥ 1 pass, ≤ maxHold).
             if reduceMotion {
-                // Fades only: background out, outline in.
                 withAnimation(.easeInOut(duration: 0.4)) {
                     glow = 1
                     if latchedCutout != nil { photoOpacity = 0 }
                 }
-                repeat {
-                    try? await Task.sleep(for: .seconds(RecreateMorphTiming.scanPass))
-                } while !latchedReady
-                    && Date().timeIntervalSince(began) < RecreateMorphTiming.maxHold
             } else {
-            withAnimation(.easeOut(duration: 0.15)) { bandOpacity = 1; glow = 1 }
-            repeat {
-                scan = 0
-                // Line and cut edge share one curve so the background is
-                // removed exactly where the line has passed.
+                withAnimation(.easeOut(duration: 0.15)) { bandOpacity = 1; glow = 1 }
                 withAnimation(.easeInOut(duration: RecreateMorphTiming.scanPass)) {
                     scan = 1
                     revealed = 1
                 }
-                try? await Task.sleep(for: .seconds(RecreateMorphTiming.scanPass))
-            } while !latchedReady
-                && Date().timeIntervalSince(began) < RecreateMorphTiming.maxHold
             }
+            try? await Task.sleep(for: .seconds(RecreateMorphTiming.scanPass))
+            bandOpacity = 0
+            while !latchedReady && !finished && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard !finished else { return }
 
             // Lift: band, background and scrim go; the person stays, glowing.
             let hasSubject = latchedCutout != nil

@@ -66,7 +66,6 @@ struct CameraView: View {
                 vm.setCameraModeActive(isCameraMode)
             }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
-                appState.isCameraFeedSettled = settled
                 if settled { feedHasSettledOnce = true }
             }
             .onChange(of: appState.isBackgroundVisionBusy) { _, busy in
@@ -182,7 +181,7 @@ struct CameraView: View {
                 RecreateMorphView(
                     request: morph,
                     cutout: appState.references.first { $0.id == morph.referenceID }?.personCutout,
-                    isReady: appState.isCameraFeedSettled && appState.isOverlayReady(for: morph.referenceID),
+                    isReady: vm.isFeedSettled,
                     viewfinder: appState.viewfinderFrame,
                     overlayOpacity: referenceOverlayOpacity
                 ) {

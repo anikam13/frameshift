@@ -4,8 +4,18 @@ import Combine
 /// Serializes Vision / person-segmentation so restore, imports, and the
 /// sample pack never stampede the Neural Engine against the camera.
 private actor VisionWorkQueue {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
     func run(_ body: @Sendable () async -> Void) async {
+        // Actors are reentrant across await. Hand off one slot in FIFO order.
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
         await body()
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
     }
 }
 
@@ -33,23 +43,6 @@ class AppState: ObservableObject {
     /// holds the overlay back until it lands so the person isn't shown twice.
     @Published var morphReferenceID: UUID?
     var isRecreateMorphInFlight: Bool { morphReferenceID != nil }
-    /// Mirrors `CameraViewModel.isFeedSettled` for the Recreate scan, which
-    /// can be hosted outside the camera (the preview cover).
-    @Published var isCameraFeedSettled = false
-
-    /// Is this reference's overlay final? True once its cutout is in memory,
-    /// or when no cutout is coming (analysis failed). An unanalyzed import
-    /// stays false — the scan's timeout covers it.
-    func isOverlayReady(for id: UUID) -> Bool {
-        guard let ref = references.first(where: { $0.id == id }) else { return true }
-        return ref.personCutout != nil || ref.analysisFailed || cutoutLookupDone.contains(id)
-    }
-
-    /// References whose on-disk cutout lookup finished — found or not (no
-    /// person segmented). Lets the reveal stop waiting for a cutout that
-    /// doesn't exist.
-    @Published private(set) var cutoutLookupDone: Set<UUID> = []
-
     /// Quick-row Recreate: the camera hosts the morph above the gallery.
     @Published var recreateMorph: RecreateMorphRequest?
 
@@ -89,19 +82,21 @@ class AppState: ObservableObject {
 
     var hasReferences: Bool { !references.isEmpty }
 
-    func addReference(_ photo: ReferencePhoto, imageData: Data) {
+    @discardableResult
+    func addReference(_ photo: ReferencePhoto, imageData: Data) -> Task<Void, Never> {
         let hadActive = activeReference != nil
         references.insert(photo, at: 0)
         // Importing doesn't change what the camera is shooting against —
         // only Recreate / the picker does. Keep the active reference's index.
         activeReferenceIndex = hadActive ? activeReferenceIndex + 1 : 0
         let id = photo.id
-        Task.detached(priority: .utility) { [store] in
+        let write = Task.detached(priority: .utility) { [store] in
             if !store.saveImageData(imageData, id: id) {
                 await MainActor.run { self.showTransientNotice("Couldn't save this reference") }
             }
         }
         persistManifest()
+        return write
     }
 
     /// Shared import path for PhotosPicker and sample pack.
@@ -351,11 +346,9 @@ class AppState: ObservableObject {
         Task.detached(priority: .userInitiated) { [store] in
             let cutout = store.loadCutout(id: id)
             guard let cutout else {
-                await MainActor.run { _ = self.cutoutLookupDone.insert(id) }
                 return
             }
             await MainActor.run {
-                self.cutoutLookupDone.insert(id)
                 guard let idx = self.references.firstIndex(where: { $0.id == id }),
                       self.references[idx].personCutout == nil
                 else { return }
@@ -380,11 +373,13 @@ class AppState: ObservableObject {
             store.loadAll()
         }.value
 
+        let repairKey = "didRetryBundledImageWritesV1"
         if restored.references.isEmpty {
             // First launch: the curated Explore set ships in the bundle.
             // Seed it, then analyze in the background (gallery comes first).
             await seedBundledSamplesIntoLibrary()
             guard !references.isEmpty else { return }
+            UserDefaults.standard.set(true, forKey: repairKey)
             let ids = references.map(\.id)
             scheduleRestoreAnalysis(activeID: ids[0], queuedIDs: Array(ids.dropFirst()), yieldForCamera: false)
             return
@@ -422,7 +417,19 @@ class AppState: ObservableObject {
             ensureCutoutLoaded(for: activeID)
         }
 
-        let needingIDs = restored.references.filter(\.needsAnalysis).map(\.id)
+        // Older builds could mark a bundled photo failed before its JPEG existed.
+        // Retry those once, preserving real failures on subsequent launches.
+        if !UserDefaults.standard.bool(forKey: repairKey) {
+            for index in references.indices where references[index].analysisFailed {
+                if let name = references[index].bundledAssetName,
+                   SampleReferencePack.assetNames.contains(name) {
+                    references[index].analysisFailed = false
+                }
+            }
+            persistManifest()
+            UserDefaults.standard.set(true, forKey: repairKey)
+        }
+        let needingIDs = references.filter { !$0.analysisFailed && $0.spec == nil }.map(\.id)
         guard !needingIDs.isEmpty else { return }
 
         let ordered = needingIDs.contains(activeID)
@@ -448,9 +455,11 @@ class AppState: ObservableObject {
                 return (name, display, data)
             }
         }.value
-        for (name, display, data) in prepared {
+        // Restore analysis reads the JPEG from disk. Finish the atomic writes first.
+        let writes = prepared.map { name, display, data in
             addReference(ReferencePhoto(image: display, bundledAssetName: name), imageData: data)
         }
+        for write in writes { await write.value }
     }
 
     /// Pulls new Explore references from `RemoteReferenceFeed` (once per
@@ -545,17 +554,29 @@ class AppState: ObservableObject {
             while !UserDefaults.standard.bool(forKey: Welcome.doneKey) {
                 try? await Task.sleep(for: .milliseconds(300))
             }
-            await performVisionWork {
-                // Let AVCaptureSession.startRunning claim the first beat.
-                if yieldForCamera {
-                    try? await Task.sleep(for: .milliseconds(800))
+            if yieldForCamera {
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            var remaining = [activeID] + queuedIDs
+            while !remaining.isEmpty && !Task.isCancelled {
+                // Re-evaluate between photos. Let live detection run while
+                // the camera is open instead of processing the entire gallery.
+                guard let index = Self.nextAnalysisIndex(
+                    pending: remaining, selected: activeReference?.id, camera: selectedTab == .camera
+                ) else {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
                 }
-                await analyzeOne(activeID)
-                for id in queuedIDs {
-                    await analyzeOne(id)
-                }
+                let id = remaining.remove(at: index)
+                guard references.contains(where: { $0.id == id }) else { continue }
+                await performVisionWork { await analyzeOne(id) }
             }
         }
+    }
+
+    static func nextAnalysisIndex(pending: [UUID], selected: UUID?, camera: Bool) -> Int? {
+        if let selected, let index = pending.firstIndex(of: selected) { return index }
+        return camera ? nil : pending.indices.first
     }
 
     /// Runs Vision work one job at a time and publishes busy state for the camera.
