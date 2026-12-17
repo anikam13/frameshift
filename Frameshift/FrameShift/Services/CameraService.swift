@@ -1,5 +1,6 @@
 import AVFoundation
 import UIKit
+import Vision
 import Combine
 
 /// Manages capture session, multi-lens zoom (0.5×–3×), and live frame delivery.
@@ -35,7 +36,13 @@ class CameraService: NSObject, ObservableObject {
     /// photo matches what the user framed.
     weak var previewLayer: AVCaptureVideoPreviewLayer?
 
-    /// Called on `videoQueue` with each sampled frame (throttled to ~1 fps by the consumer).
+    private let qrScanner = QRFrameScanner()
+
+    func setQRHandler(_ handler: (@MainActor @Sendable (String?) -> Void)?) {
+        videoQueue.async { [qrScanner] in qrScanner.start(handler) }
+    }
+
+    /// Called on videoQueue for live coaching when QR scanning is off.
     var onVideoFrame: ((CVPixelBuffer) -> Void)?
 
     enum AuthorizationState { case unknown, notDetermined, authorized, denied }
@@ -68,7 +75,7 @@ class CameraService: NSObject, ObservableObject {
         #if DEBUG && targetEnvironment(simulator)
         if let feed = SimulatedCameraFeed.shared {
             authorizationState = .authorized
-            feed.start(on: videoQueue) { [weak self] buffer in self?.onVideoFrame?(buffer) }
+            feed.start(on: videoQueue) { [weak self] buffer in self?.deliverFrame(buffer) }
             isRunning = true
             return
         }
@@ -486,7 +493,11 @@ extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        onVideoFrame?(buffer)
+        deliverFrame(buffer)
+    }
+
+    private func deliverFrame(_ buffer: CVPixelBuffer) {
+        if !qrScanner.consume(buffer) { onVideoFrame?(buffer) }
     }
 }
 
@@ -533,5 +544,42 @@ nonisolated extension CameraService: AVCapturePhotoCaptureDelegate {
 
         guard let croppedCG = cgImage.cropping(to: pixelRect) else { return image }
         return UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
+
+// Confined to CameraService.videoQueue. Reuse the existing output so switching
+// modes never reconfigures the capture session or retains a queue of frames.
+private nonisolated final class QRFrameScanner: @unchecked Sendable {
+    private var handler: (@MainActor @Sendable (String?) -> Void)?
+    private var nextFrame: TimeInterval = 0
+
+    func start(_ handler: (@MainActor @Sendable (String?) -> Void)?) {
+        self.handler = handler
+        nextFrame = 0
+    }
+
+    func consume(_ buffer: CVPixelBuffer) -> Bool {
+        guard let handler else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= nextFrame else { return true }
+        nextFrame = now + 0.25
+        do {
+            guard let value = try QRDecoder.decode(buffer) else { return true }
+            self.handler = nil
+            Task { @MainActor in handler(value) }
+        } catch {
+            self.handler = nil
+            Task { @MainActor in handler(nil) }
+        }
+        return true
+    }
+}
+
+nonisolated enum QRDecoder {
+    static func decode(_ buffer: CVPixelBuffer) throws -> String? {
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])
+        return request.results?.compactMap { $0.payloadStringValue }.first { !$0.isEmpty }
     }
 }

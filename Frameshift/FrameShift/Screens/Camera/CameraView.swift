@@ -14,9 +14,12 @@ struct CameraView: View {
     @EnvironmentObject var appState: AppState
     @StateObject private var vm = CameraViewModel()
 
-    // Hold on the reference thumbnail: full reference, opaque, in the
-    // overlay's placement until the finger lifts. The task is the pending
-    // hold-threshold timer; cancelled when the finger lifts early (= tap).
+    @State private var qrSession: UUID?
+    @State private var qrResult: String?
+    @State private var qrFailed = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    // Hold the reference thumbnail to peek until the finger lifts.
     @State private var showReferencePeek = false
     @State private var peekArmTask: Task<Void, Never>?
     @State private var isSessionPresented = false
@@ -61,8 +64,12 @@ struct CameraView: View {
                 vm.setCameraModeActive(isCameraMode)
                 vm.setLiveVisionSuspended(appState.isBackgroundVisionBusy)
             }
-            .onDisappear { vm.onDisappear() }
+            .onDisappear { endQR(); vm.onDisappear() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { endQR() }
+            }
             .onChange(of: appState.selectedTab) { _, _ in
+                if !isCameraMode { endQR() }
                 vm.setCameraModeActive(isCameraMode)
             }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
@@ -203,7 +210,17 @@ struct CameraView: View {
 
     private var cameraScreen: some View {
         VStack(spacing: 0) {
-            topBar
+            if qrSession != nil {
+                HStack {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                    Spacer()
+                    Button("Done", action: endQR).frame(minHeight: 44)
+                }
+                .padding(.horizontal)
+                .foregroundStyle(.white)
+            } else {
+                topBar
+            }
 
             if let notice = activeNotice {
                 NoticeToast(
@@ -225,13 +242,42 @@ struct CameraView: View {
 
             Spacer(minLength: 0)
 
-            if cameraUsable {
-                zoomRow
+            if qrSession != nil {
+                Text("Point the camera at a QR code")
+                    .foregroundStyle(.white)
+                    .padding()
+            } else {
+                if cameraUsable { zoomRow }
+                captureControls
             }
-            captureControls
         }
         .background(rootBackground.ignoresSafeArea())
         .animation(.easeOut(duration: 0.2), value: activeNotice?.message)
+        .sheet(isPresented: Binding(
+            get: { qrResult != nil || qrFailed },
+            set: { if !$0 { endQR() } }
+        )) {
+            QRResultView(value: qrResult, done: endQR)
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func startQR() {
+        let id = UUID()
+        qrSession = id
+        vm.camera.setQRHandler { value in
+            guard qrSession == id else { return }
+            qrResult = value
+            qrFailed = value == nil
+        }
+    }
+
+    private func endQR() {
+        guard qrSession != nil else { return }
+        qrSession = nil
+        qrResult = nil
+        qrFailed = false
+        vm.camera.setQRHandler(nil)
     }
 
     // MARK: Top bar
@@ -341,6 +387,7 @@ struct CameraView: View {
             isEvalHUDVisible: isEvalVisible,
             setGrid: { vm.isGridVisible = $0 },
             setAspect: { vm.captureAspect = $0 },
+            scanQR: startQR,
             setEval: setEval
         )
         .equatable()
@@ -420,7 +467,7 @@ struct CameraView: View {
             }
             .clipped()
             .overlay(alignment: .top) {
-                if cameraUsable, let unavailable = unavailableReference {
+                if qrSession == nil, cameraUsable, let unavailable = unavailableReference {
                     ReferenceUnavailableCard(
                         onRetry: { appState.retryAnalysis(id: unavailable.id) },
                         onDismiss: { dismissedUnavailableIDs.insert(unavailable.id) }
@@ -428,7 +475,7 @@ struct CameraView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 20)
                     .transition(.opacity)
-                } else if cameraUsable, let pill = coachingContent {
+                } else if qrSession == nil, cameraUsable, let pill = coachingContent {
                     CoachingPill(content: pill) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             vm.isCoachingCollapsed.toggle()
@@ -442,7 +489,7 @@ struct CameraView: View {
             }
             #if DEBUG
             .overlay(alignment: .bottomLeading) {
-                if cameraUsable && vm.isEvalHUDVisible {
+                if qrSession == nil && cameraUsable && vm.isEvalHUDVisible {
                     CoachEvalHUD(eval: vm.eval) { vm.isEvalHUDVisible = false }
                         .padding(10)
                 }
@@ -474,70 +521,73 @@ struct CameraView: View {
                         .onEnded { _ in vm.handleExposureDragEnded() }
                 )
 
-            // Shutter blink: the feed blacks out for an instant per frame.
-            Color.black
-                .opacity(vm.shutterBlinkVisible ? 1 : 0)
-                .allowsHitTesting(false)
-
-            if let ref = appState.activeReference {
-                let contentSize = activeSpec?.referenceSize ?? ref.image.size
-                let fitRect = ImageContentMapper.contentRect(
-                    contentSize: contentSize, in: geo.size, mode: .fit
-                )
-
-                // Overlay mode: person-only cutout at the fixed 35%; the full
-                // frame is the fallback when segmentation found no person.
-                if vm.aidMode.showsOverlay {
-                    Image(uiImage: ref.personCutout ?? ref.image)
-                        .resizable()
-                        .frame(width: fitRect.width, height: fitRect.height)
-                        .position(x: fitRect.midX, y: fitRect.midY)
-                        .opacity(appState.isRecreateMorphInFlight ? 0 : referenceOverlayOpacity)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-
-                if showReferencePeek {
-                    Image(uiImage: ref.image)
-                        .resizable()
-                        .frame(width: fitRect.width, height: fitRect.height)
-                        .position(x: fitRect.midX, y: fitRect.midY)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-            }
-
-            if vm.isGridVisible {
-                GridOverlay()
-                    .opacity(vm.overlayOpacity(whenFocused: 0.6))
+            if qrSession == nil {
+                // Shutter blink: the feed blacks out for an instant per frame.
+                Color.black
+                    .opacity(vm.shutterBlinkVisible ? 1 : 0)
                     .allowsHitTesting(false)
-            }
 
-            // Guides mode: one fixed head-target circle plus a contextual
-            // level that appears only while noticeably tilted.
-            if vm.aidMode.showsGuides, let spec = activeSpec {
-                if spec.hasTrustedPitch || spec.hasTrustedRoll {
-                    TiltPitchGuide(
-                        roll: vm.deviceRoll,
-                        pitch: vm.devicePitch,
-                        targetRoll: spec.coachRollTarget,
-                        targetPitch: spec.targetPitch ?? 0,
-                        isLevel: vm.isLevel,
-                        showPitch: spec.hasTrustedPitch,
-                        showRoll: spec.hasTrustedRoll
+                if let ref = appState.activeReference {
+                    let contentSize = activeSpec?.referenceSize ?? ref.image.size
+                    let fitRect = ImageContentMapper.contentRect(
+                        contentSize: contentSize, in: geo.size, mode: .fit
                     )
-                    .opacity(levelOpacity)
-                    .animation(.easeOut(duration: 0.25), value: vm.compositionProgress.levelOK)
-                    .allowsHitTesting(false)
+
+                    // Overlay mode: person-only cutout at the fixed 35%; the full
+                    // frame is the fallback when segmentation found no person.
+                    if vm.aidMode.showsOverlay {
+                        Image(uiImage: ref.personCutout ?? ref.image)
+                            .resizable()
+                            .frame(width: fitRect.width, height: fitRect.height)
+                            .position(x: fitRect.midX, y: fitRect.midY)
+                            .opacity(appState.isRecreateMorphInFlight ? 0 : referenceOverlayOpacity)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+
+                    if showReferencePeek {
+                        Image(uiImage: ref.image)
+                            .resizable()
+                            .frame(width: fitRect.width, height: fitRect.height)
+                            .position(x: fitRect.midX, y: fitRect.midY)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+
+                if vm.isGridVisible {
+                    GridOverlay()
+                        .opacity(vm.overlayOpacity(whenFocused: 0.6))
+                        .allowsHitTesting(false)
+                }
+
+                // Guides mode: one fixed head-target circle plus a contextual
+                // level that appears only while noticeably tilted.
+                if vm.aidMode.showsGuides, let spec = activeSpec {
+                    if spec.hasTrustedPitch || spec.hasTrustedRoll {
+                        TiltPitchGuide(
+                            roll: vm.deviceRoll,
+                            pitch: vm.devicePitch,
+                            targetRoll: spec.coachRollTarget,
+                            targetPitch: spec.targetPitch ?? 0,
+                            isLevel: vm.isLevel,
+                            showPitch: spec.hasTrustedPitch,
+                            showRoll: spec.hasTrustedRoll
+                        )
+                        .opacity(levelOpacity)
+                        .animation(.easeOut(duration: 0.25), value: vm.compositionProgress.levelOK)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    }
+
+                    SubjectPlacementGuide(
+                        spec: spec,
+                        isAligned: vm.compositionProgress.allSatisfied
+                    )
+                    .opacity(vm.overlayOpacity(whenFocused: 0.4))
                     .transition(.opacity)
                 }
 
-                SubjectPlacementGuide(
-                    spec: spec,
-                    isAligned: vm.compositionProgress.allSatisfied
-                )
-                .opacity(vm.overlayOpacity(whenFocused: 0.4))
-                .transition(.opacity)
             }
 
             if let point = vm.focusPoint {
@@ -888,6 +938,7 @@ private struct CameraMoreMenu: View, Equatable {
     let isEvalHUDVisible: Bool
     let setGrid: (Bool) -> Void
     let setAspect: (CameraViewModel.CaptureAspect) -> Void
+    let scanQR: () -> Void
     let setEval: (Bool) -> Void
 
     static func == (a: Self, b: Self) -> Bool {
@@ -900,6 +951,9 @@ private struct CameraMoreMenu: View, Equatable {
         Menu {
             Button { setGrid(!isGridVisible) } label: {
                 Label(isGridVisible ? "Hide Grid" : "Show Grid", systemImage: "grid")
+            }
+            Button(action: scanQR) {
+                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
             }
             Section("Aspect Ratio") {
                 aspectButton("4:3 · Posts", .fourThree)
@@ -930,6 +984,54 @@ private struct CameraMoreMenu: View, Equatable {
                 Label(title, systemImage: "checkmark")
             } else {
                 Text(title)
+            }
+        }
+    }
+}
+
+enum QRLink {
+    static func webURL(_ text: String) -> URL? {
+        guard let url = URL(string: text, encodingInvalidCharacters: false),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+}
+
+private struct QRResultView: View {
+    let value: String?
+    let done: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let value {
+                        Text(verbatim: value).textSelection(.enabled)
+                        if let url = QRLink.webURL(value) {
+                            Link(destination: url) {
+                                Label("Open Website", systemImage: "safari")
+                            }
+                        }
+                        Button {
+                            UIPasteboard.general.string = value
+                            copied = true
+                        } label: {
+                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                    } else {
+                        Text("Couldn’t scan the QR code. Close this sheet and try again.")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("QR Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done", action: done) }
             }
         }
     }
