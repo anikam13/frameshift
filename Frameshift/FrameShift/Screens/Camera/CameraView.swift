@@ -22,8 +22,7 @@ struct CameraView: View {
     // Hold the reference thumbnail to peek until the finger lifts.
     @State private var showReferencePeek = false
     @State private var peekArmTask: Task<Void, Never>?
-    @State private var preparingVideo = false
-    @State private var recordingVideo = false
+    @StateObject private var recorder = VideoRecorder()
     @State private var isSessionPresented = false
     @AppStorage(FirstUseTour.cameraDoneKey) private var cameraTourDone = false
     @State private var cameraTourStep: Int?
@@ -66,12 +65,12 @@ struct CameraView: View {
                 vm.setCameraModeActive(isCameraMode)
                 vm.setLiveVisionSuspended(appState.isBackgroundVisionBusy)
             }
-            .onDisappear { endQR(); vm.onDisappear() }
+            .onDisappear { recorder.stop(); endQR(); vm.onDisappear() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { endQR() }
+                if phase == .background { recorder.stop(); endQR() }
             }
             .onChange(of: appState.selectedTab) { _, _ in
-                if !isCameraMode { endQR() }
+                if !isCameraMode { recorder.stop(); endQR() }
                 vm.setCameraModeActive(isCameraMode)
             }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
@@ -110,15 +109,16 @@ struct CameraView: View {
             .onChange(of: appState.activeReference?.spec) { _, _ in
                 vm.updateActiveSpec(activeSpec)
             }
-            .disabled(preparingVideo)
-            .fullScreenCover(isPresented: $recordingVideo, onDismiss: {
-                vm.camera.returnFromRecorder()
-            }) {
-                VideoRecorder(front: vm.isFrontCamera) { message in
-                    recordingVideo = false
-                    if let message { appState.showTransientNotice(message) }
-                }
-                .ignoresSafeArea()
+            .onReceive(NotificationCenter.default.publisher(
+                for: AVCaptureSession.wasInterruptedNotification, object: vm.camera.session
+            )) { _ in recorder.stop() }
+            .alert("Video couldn’t be saved", isPresented: Binding(
+                get: { recorder.failedURL != nil }, set: { _ in }
+            )) {
+                Button("Try Again") { recorder.retry() }
+                Button("Discard Video", role: .destructive) { recorder.discard() }
+            } message: {
+                Text("Check Photos access and available storage, then try again.")
             }
             .sheet(isPresented: $isSessionPresented) {
                 SessionGalleryView()
@@ -235,6 +235,9 @@ struct CameraView: View {
                 .foregroundStyle(.white)
             } else {
                 topBar
+                    .opacity(recorder.phase == .idle ? 1 : 0)
+                    .disabled(recorder.phase != .idle)
+                    .overlay { recordingStatus }
             }
 
             if let notice = activeNotice {
@@ -490,7 +493,7 @@ struct CameraView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 20)
                     .transition(.opacity)
-                } else if qrSession == nil, cameraUsable, let pill = coachingContent {
+                } else if recorder.phase == .idle, qrSession == nil, cameraUsable, let pill = coachingContent {
                     CoachingPill(content: pill) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             vm.isCoachingCollapsed.toggle()
@@ -744,6 +747,9 @@ struct CameraView: View {
             .opacity(cameraUsable ? 1 : 0)
             .disabled(!cameraUsable)
         }
+        .disabled(recorder.phase != .idle)
+        .allowsHitTesting(recorder.phase == .idle)
+        .opacity(recorder.phase == .idle ? 1 : 0.35)
         .overlay { videoButton.offset(x: 65) }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -751,34 +757,57 @@ struct CameraView: View {
         .frame(height: 108)
     }
 
+    @ViewBuilder private var recordingStatus: some View {
+        Group {
+            switch recorder.phase {
+            case .idle: EmptyView()
+            case .preparing: Text("Starting video…")
+            case .saving: Text("Saving video…")
+            case .recording(let start):
+                TimelineView(.periodic(from: start, by: 1)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
+                    HStack(spacing: 7) {
+                        Circle().fill(.red).frame(width: 9, height: 9)
+                        Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
+                            .monospacedDigit()
+                    }
+                    .accessibilityLabel("Recording video, \(elapsed) seconds")
+                }
+            }
+        }
+        .font(.headline)
+        .foregroundStyle(.white)
+    }
+
     private var videoButton: some View {
         Button {
-            guard VideoRecorder.available else {
-                appState.showTransientNotice("Video recording is unavailable on this device")
-                return
-            }
-            preparingVideo = true
-            Task {
-                await vm.camera.handOffToRecorder()
-                preparingVideo = false
-                guard isCameraMode, scenePhase == .active else {
-                    vm.camera.returnFromRecorder()
-                    return
-                }
-                recordingVideo = true
+            if recorder.phase == .idle {
+                recorder.start(camera: vm.camera, state: appState,
+                               wide: vm.captureAspect == .sixteenNine, front: vm.isFrontCamera)
+            } else {
+                recorder.stop()
             }
         } label: {
-            Image(systemName: "video.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.red)
-                .frame(width: 36, height: 36)
-                .background(Color.cameraControl, in: Circle())
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            ZStack {
+                Circle().fill(Color.cameraControl).frame(width: 36, height: 36)
+                switch recorder.phase {
+                case .idle:
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                case .recording:
+                    RoundedRectangle(cornerRadius: 3).fill(.red).frame(width: 17, height: 17)
+                case .preparing, .saving:
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Record video")
-        .disabled(vm.cameraAuthorizationState != .authorized || vm.isBursting)
+        .accessibilityLabel(recorder.phase == .idle ? "Record video" : "Stop recording")
+        .disabled(vm.cameraAuthorizationState != .authorized || vm.isBursting ||
+                  recorder.phase == .saving || recorder.phase == .preparing)
     }
 
     /// Most recent capture with the session's saved-photo count badge.

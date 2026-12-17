@@ -12,7 +12,7 @@ The app makes one kind of network request: on launch it downloads the list of cu
 
 ## Camera Access
 
-FrameShift requests camera access to show the live viewfinder and to capture photos and videos. The video recorder requests microphone access for sound. Videos you choose to keep are saved to Apple Photos. Camera frames are analyzed on-device (using Apple's Vision framework) to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo or video.
+FrameShift requests camera access to show the live viewfinder and to capture photos and videos. The video recorder requests microphone access for sound. When you stop recording, FrameShift saves the video to Apple Photos and removes its temporary copy after saving or discarding it. Camera frames are analyzed on-device (using Apple's Vision framework) to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo or video.
 
 ## Photo Library Access
 

@@ -2,6 +2,7 @@ import AVFoundation
 import UIKit
 import Vision
 import Combine
+import os
 
 /// Manages capture session, multi-lens zoom (0.5×–3×), and live frame delivery.
 class CameraService: NSObject, ObservableObject {
@@ -15,26 +16,59 @@ class CameraService: NSObject, ObservableObject {
     private let photoProcessingQueue = DispatchQueue(label: "frameshift.photo-processing", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "frameshift.video", qos: .userInitiated)
 
-    // Access only on sessionQueue, including interruption recovery.
-    private var recorderOwnsCamera = false
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private var microphone: AVCaptureDeviceInput?
+    // Mutated and sampled exclusively on videoQueue.
+    nonisolated(unsafe) private var clip: ClipWriter?
 
-    func handOffToRecorder() async {
-        await withCheckedContinuation { continuation in
-            sessionQueue.async {
-                self.recorderOwnsCamera = true
-                if self.session.isRunning { self.session.stopRunning() }
-                continuation.resume()
+    func beginClip(_ writer: ClipWriter) {
+        sessionQueue.async {
+            guard self.session.isRunning,
+                  let device = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: device) else {
+                writer.abortStartup()
+                return
             }
+            self.session.beginConfiguration()
+            guard self.session.canAddInput(input) else {
+                self.session.commitConfiguration()
+                writer.abortStartup()
+                return
+            }
+            self.session.addInput(input)
+            guard self.session.canAddOutput(self.audioOutput) else {
+                self.session.removeInput(input)
+                self.session.commitConfiguration()
+                writer.abortStartup()
+                return
+            }
+            self.microphone = input
+            self.audioOutput.setSampleBufferDelegate(self, queue: self.videoQueue)
+            self.session.addOutput(self.audioOutput)
+            self.session.commitConfiguration()
+            self.videoQueue.async { self.clip = writer }
         }
-        isRunning = false
     }
 
-    func returnFromRecorder() {
-        sessionQueue.async {
-            self.recorderOwnsCamera = false
-            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
-            if !self.session.isRunning { self.session.startRunning() }
-            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+    func endClip() async -> URL? {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                self.videoQueue.async {
+                    guard let writer = self.clip else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    self.clip = nil
+                    writer.finish { continuation.resume(returning: $0) }
+                }
+                if let input = self.microphone {
+                    self.session.beginConfiguration()
+                    self.session.removeOutput(self.audioOutput)
+                    self.session.removeInput(input)
+                    self.microphone = nil
+                    self.session.commitConfiguration()
+                }
+            }
         }
     }
 
@@ -66,7 +100,11 @@ class CameraService: NSObject, ObservableObject {
     }
 
     /// Called on videoQueue for live coaching when QR scanning is off.
-    var onVideoFrame: ((CVPixelBuffer) -> Void)?
+    nonisolated(unsafe) private let frameHandler = OSAllocatedUnfairLock<((CVPixelBuffer) -> Void)?>(uncheckedState: nil)
+    var onVideoFrame: ((CVPixelBuffer) -> Void)? {
+        get { frameHandler.withLockUnchecked { $0 } }
+        set { frameHandler.withLockUnchecked { $0 = newValue } }
+    }
 
     enum AuthorizationState { case unknown, notDetermined, authorized, denied }
 
@@ -140,7 +178,7 @@ class CameraService: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
-                guard !self.recorderOwnsCamera, !self.session.isRunning else { return }
+                guard !self.session.isRunning else { return }
                 self.session.startRunning()
                 DispatchQueue.main.async { self.isRunning = self.session.isRunning }
             }
@@ -148,7 +186,7 @@ class CameraService: NSObject, ObservableObject {
     }
 
     private func setupSession() {
-        guard !recorderOwnsCamera, !session.isRunning else { return }
+        guard !session.isRunning else { return }
 
         resolveBackDevice()
         let ultraWideAvailable = hasUltraWide
@@ -509,18 +547,27 @@ class CameraService: NSObject, ObservableObject {
 
 // MARK: - Video frames
 
-extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
+nonisolated extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        let isVideo = CMSampleBufferGetImageBuffer(sampleBuffer) != nil
+        if let clip {
+            // Synchronous Vision work on this queue could drop audio or frames.
+            // Keep the preview and reference layers live without reanalyzing.
+            clip.append(sampleBuffer, isVideo: isVideo)
+            return
+        }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         deliverFrame(buffer)
     }
 
     private func deliverFrame(_ buffer: CVPixelBuffer) {
-        if !qrScanner.consume(buffer) { onVideoFrame?(buffer) }
+        guard !qrScanner.consume(buffer) else { return }
+        let handler = frameHandler.withLockUnchecked { $0 }
+        handler?(buffer)
     }
 }
 

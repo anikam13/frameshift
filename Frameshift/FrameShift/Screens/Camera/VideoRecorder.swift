@@ -1,91 +1,189 @@
+import AVFoundation
 import SwiftUI
-import Photos
-import UniformTypeIdentifiers
 
-/// The system recorder owns the camera only while this cover is presented.
-struct VideoRecorder: UIViewControllerRepresentable {
-    let front: Bool
-    let finish: (String?) -> Void
+/// Both sample delegates and start/finish run on CameraService.videoQueue.
+nonisolated final class ClipWriter: @unchecked Sendable {
+    private let writer: AVAssetWriter
+    private let video: AVAssetWriterInput
+    private let audio: AVAssetWriterInput
+    private var firstFrame: CMTime?
+    private var started: (@Sendable () -> Void)?
+    private var failed: (@Sendable () -> Void)?
 
-    static var available: Bool {
-        UIImagePickerController.isSourceTypeAvailable(.camera)
-            && UIImagePickerController.availableMediaTypes(for: .camera)?.contains(UTType.movie.identifier) == true
+    init?(wide: Bool, front: Bool, started: @escaping @Sendable () -> Void,
+          failed: @escaping @Sendable () -> Void) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        guard let file = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return nil }
+        writer = file
+        let width = wide ? 1920 : 1440
+        video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width, AVVideoHeightKey: 1080,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill
+        ])
+        // Native sensor buffers are landscape. Match the portrait preview,
+        // including the mirrored front camera, without rotating each frame.
+        video.transform = front
+            ? CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+            : CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 1080, ty: 0)
+        audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96000
+        ])
+        self.started = started
+        self.failed = failed
+        video.expectsMediaDataInRealTime = true
+        audio.expectsMediaDataInRealTime = true
+        guard file.canAdd(video) else { return nil }
+        file.add(video)
+        guard file.canAdd(audio) else { return nil }
+        file.add(audio)
+        guard file.startWriting() else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let picker = UIImagePickerController()
-        picker.sourceType = .camera
-        picker.mediaTypes = [UTType.movie.identifier]
-        picker.cameraCaptureMode = .video
-        if front && UIImagePickerController.isCameraDeviceAvailable(.front) {
-            picker.cameraDevice = .front
+    func append(_ sample: CMSampleBuffer, isVideo: Bool) {
+        guard failed != nil, CMSampleBufferDataIsReady(sample) else { return }
+        guard writer.status == .writing else { fail(); return }
+        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        if firstFrame == nil {
+            guard isVideo else { return }
+            writer.startSession(atSourceTime: time)
+            firstFrame = time
         }
-        picker.videoQuality = .typeHigh
-        picker.delegate = context.coordinator
-        return picker
+        guard let firstFrame, time >= firstFrame else { return }
+        let input = isVideo ? video : audio
+        guard input.isReadyForMoreMediaData else { return }
+        guard input.append(sample) else { fail(); return }
+        if isVideo {
+            started?()
+            started = nil
+        }
     }
 
-    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+    func abortStartup() {
+        fail()
+        finish { _ in }
+    }
 
-    @MainActor
-    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
-        let finish: (String?) -> Void
-        private var saving = false
+    private func fail() {
+        failed?()
+        failed = nil
+    }
 
-        init(finish: @escaping (String?) -> Void) { self.finish = finish }
-
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            if !saving { finish(nil) }
+    func finish(_ completion: @escaping @Sendable (URL?) -> Void) {
+        let url = writer.outputURL
+        guard started == nil, failed != nil, writer.status == .writing else {
+            if writer.status == .writing { writer.cancelWriting() }
+            try? FileManager.default.removeItem(at: url)
+            completion(nil)
+            return
         }
+        video.markAsFinished()
+        audio.markAsFinished()
+        writer.finishWriting { [self] in
+            if writer.status == .completed {
+                completion(url)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+                completion(nil)
+            }
+        }
+    }
+}
 
-        func imagePickerController(_ picker: UIImagePickerController,
-                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            guard let url = info[.mediaURL] as? URL else {
-                finish("Couldn’t read the recording")
+@MainActor
+final class VideoRecorder: ObservableObject {
+    enum Phase: Equatable {
+        case idle, preparing, recording(Date), saving
+    }
+    @Published private(set) var phase: Phase = .idle
+    @Published var failedURL: URL?
+    private var startup: Task<Void, Never>?
+    private var camera: CameraService?
+    private var state: AppState?
+    private var attempt = UUID()
+
+    func start(camera: CameraService, state: AppState, wide: Bool, front: Bool) {
+        guard phase == .idle, failedURL == nil else { return }
+        self.camera = camera
+        self.state = state
+        phase = .preparing
+        let id = UUID()
+        attempt = id
+        startup = Task {
+            let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+            guard !Task.isCancelled else { return }
+            guard allowed else {
+                state.showTransientNotice("Allow microphone access in Settings to record video")
+                phase = .idle
                 return
             }
-            save(url, from: picker)
-        }
-
-        // Keep the recorder and its temporary URL alive until Photos confirms.
-        private func save(_ url: URL, from picker: UIImagePickerController) {
-            guard !saving else { return }
-            saving = true
-            let spinner = UIActivityIndicatorView(style: .large)
-            spinner.accessibilityLabel = "Saving video"
-            spinner.center = CGPoint(x: picker.view.bounds.midX, y: picker.view.bounds.midY)
-            spinner.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin, .flexibleTopMargin, .flexibleBottomMargin]
-            picker.view.addSubview(spinner)
-            picker.view.isUserInteractionEnabled = false
-            spinner.startAnimating()
-            let background = CaptureBackgroundTime()
-            Task {
-                defer { background.finish() }
-                let result = await PhotoLibrarySaver.saveVideo(url)
-                spinner.removeFromSuperview()
-                picker.view.isUserInteractionEnabled = true
-                saving = false
-                let message: String
-                switch result {
-                case .saved:
-                    finish("Video saved to Photos")
-                    return
-                case .deniedOrRestricted:
-                    message = "Allow FrameShift to add to Photos in Settings, then try again."
-                case .failed:
-                    message = "Check available storage and try again."
+            guard let writer = ClipWriter(wide: wide, front: front, started: {
+                Task { @MainActor [weak self] in
+                    guard let self, self.attempt == id, self.phase == .preparing else { return }
+                    self.phase = .recording(Date())
                 }
-                let alert = UIAlertController(title: "Video couldn’t be saved", message: message, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "Try Again", style: .default) { _ in
-                    self.save(url, from: picker)
-                })
-                alert.addAction(UIAlertAction(title: "Discard Video", style: .destructive) { _ in
-                    self.finish(nil)
-                })
-                picker.present(alert, animated: true)
+            }, failed: {
+                Task { @MainActor [weak self] in
+                    guard let self, self.attempt == id else { return }
+                    self.stop()
+                }
+            }) else {
+                state.showTransientNotice("Couldn’t start video recording")
+                phase = .idle
+                return
             }
+            camera.beginClip(writer)
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled && phase == .preparing { stop() }
         }
+    }
+
+    func stop() {
+        guard let camera, phase != .idle, phase != .saving else { return }
+        startup?.cancel()
+        startup = nil
+        phase = .saving
+        let background = CaptureBackgroundTime()
+        Task {
+            defer { background.finish() }
+            guard let url = await camera.endClip() else {
+                state?.showTransientNotice("No video was recorded")
+                phase = .idle
+                return
+            }
+            await save(url)
+        }
+    }
+
+    func retry() {
+        guard let url = failedURL else { return }
+        failedURL = nil
+        phase = .saving
+        let background = CaptureBackgroundTime()
+        Task {
+            defer { background.finish() }
+            await save(url)
+        }
+    }
+
+    func discard() {
+        if let failedURL { try? FileManager.default.removeItem(at: failedURL) }
+        failedURL = nil
+    }
+
+    private func save(_ url: URL) async {
+        switch await PhotoLibrarySaver.saveVideo(url) {
+        case .saved:
+            try? FileManager.default.removeItem(at: url)
+            state?.showTransientNotice("Video saved to Photos")
+        case .failed, .deniedOrRestricted:
+            failedURL = url
+        }
+        phase = .idle
     }
 }
