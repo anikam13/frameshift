@@ -51,7 +51,7 @@ struct FrameShiftTests {
         generator.setValue(Data(text.utf8), forKey: "inputMessage")
         let code = try #require(generator.outputImage)
         let scale = floor(400 / code.extent.width)
-        let scaled = code.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let scaled = code.samplingNearest().transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = scaled.transformed(by: CGAffineTransform(translationX: 50, y: 50))
             .composited(over: CIImage(color: .white))
             .cropped(to: CGRect(x: 0, y: 0, width: 512, height: 512))
@@ -60,7 +60,9 @@ struct FrameShiftTests {
                                          [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &output)
         try #require(status == kCVReturnSuccess)
         let buffer = try #require(output)
-        CIContext().render(image, to: buffer)
+        // Render in software so the headless simulator doesn't depend on Metal.
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        context.render(image, to: buffer, bounds: image.extent, colorSpace: CGColorSpaceCreateDeviceRGB())
         let result = try QRDecoder.decode(buffer)
         #expect(result == text)
     }

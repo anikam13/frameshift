@@ -663,6 +663,10 @@ private nonisolated final class QRFrameScanner: @unchecked Sendable {
 nonisolated enum QRDecoder {
     static func decode(_ buffer: CVPixelBuffer) throws -> String? {
         let request = VNDetectBarcodesRequest()
+        #if targetEnvironment(simulator)
+        // The simulator lacks the hardware used by newer Vision revisions.
+        request.revision = VNDetectBarcodesRequestRevision1
+        #endif
         request.symbologies = [.qr]
         try VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])
         return request.results?.compactMap { $0.payloadStringValue }.first { !$0.isEmpty }
