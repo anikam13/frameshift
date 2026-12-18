@@ -22,7 +22,7 @@ verify() {
   done
   requirement="anchor apple generic and certificate leaf[subject.OU] = \"$team\" and entitlement[\"application-identifier\"] = \"$team.$identifier\""
   codesign --verify --strict -R="$requirement" "$target"
-  if ! codesign -dv --verbose=2 "$target" 2>&1 | grep -q '^Authority=Apple Distribution:'; then
+  if ! codesign -dv --verbose=2 "$target" 2>&1 | grep '^Authority=Apple Distribution:' >/dev/null; then
     echo "::error::Missing Apple Distribution signature for $identifier"
     exit 1
   fi
