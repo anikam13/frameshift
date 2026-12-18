@@ -79,6 +79,9 @@ struct SessionGalleryView: View {
                     .onPreferenceChange(TileFramesKey.self) { tileFrames = $0 }
                     .simultaneousGesture(dragSelect, including: isSelecting ? .all : .subviews)
                     .padding(.bottom, 24)
+                    .background {
+                        SessionPullObserver(enabled: !isSelecting && !isAdding) { dismiss() }
+                    }
                 }
                 .accessibilityIdentifier("sessionGalleryGrid")
                 .scrollDisabled(dragAnchor != nil)
@@ -432,5 +435,62 @@ extension ColorScheme {
     /// window — for light/dark surfaces presented from the camera.
     static var system: ColorScheme {
         UIScreen.main.traitCollection.userInterfaceStyle == .dark ? .dark : .light
+    }
+}
+
+/// Observe the existing scroll gesture so vertical drags on a photo still
+/// scroll normally. The sheet alone can miss swipes on a short grid.
+private struct SessionPullObserver: UIViewRepresentable {
+    let enabled: Bool
+    let dismiss: () -> Void
+
+    func makeUIView(context: Context) -> Observer {
+        let view = Observer()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Observer, context: Context) {
+        view.dismiss = enabled ? dismiss : nil
+        if !enabled { view.eligible = false }
+    }
+
+    static func dismantleUIView(_ view: Observer, coordinator: ()) {
+        view.observe(nil)
+    }
+
+    final class Observer: UIView {
+        private weak var scroll: UIScrollView?
+        var dismiss: (() -> Void)?
+        var eligible = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            var parent = superview
+            while let view = parent, !(view is UIScrollView) { parent = view.superview }
+            observe(window == nil ? nil : parent as? UIScrollView)
+        }
+
+        func observe(_ view: UIScrollView?) {
+            guard scroll !== view else { return }
+            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(pan))
+            scroll = view
+            view?.panGestureRecognizer.addTarget(self, action: #selector(pan))
+        }
+
+        @objc private func pan(_ gesture: UIPanGestureRecognizer) {
+            guard let scroll else { return }
+            switch gesture.state {
+            case .began:
+                eligible = dismiss != nil && scroll.contentOffset.y <= -scroll.adjustedContentInset.top + 1
+            case .ended:
+                let delta = gesture.translation(in: window)
+                if eligible && delta.y > 72 && delta.y > abs(delta.x) * 1.5 { dismiss?() }
+                eligible = false
+            case .cancelled, .failed:
+                eligible = false
+            default: break
+            }
+        }
     }
 }

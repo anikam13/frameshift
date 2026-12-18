@@ -64,9 +64,12 @@ final class FrameShiftUITests: XCTestCase {
         grid.swipeDown()
         XCTAssertTrue(app.buttons["Cancel"].exists)
         app.buttons["Cancel"].tap()
+        let back = app.buttons["Back to Camera"]
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
         grid.swipeDown()
-        XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["Back to Camera"].exists)
+        XCTAssertTrue(back.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(grid.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(thumbnail.isHittable)
     }
 
     @MainActor

@@ -1,1 +1,5 @@
-Test Recreate on a fresh install, QR scanning, photo saving after Lock Screen launch, swiping down from the session gallery, and in-camera video with audio.
+Choose a reference and tap Recreate. Check that the overlay appears promptly and stays ready when you return. Take a photo, open its thumbnail and swipe down to return to the camera. Try the Lock Screen camera control on iOS 18 or later and check that the photo saves after you relock.
+
+Tap the red video button, zoom while recording, then stop. Check framing, sound and playback in Apple Photos. The in-app session gallery shows photos only.
+
+Try Scan QR Code in the three-dot menu with both text and a website. Please include your iPhone model, iOS version and steps to reproduce any issue in TestFlight feedback.

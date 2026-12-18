@@ -1,6 +1,6 @@
 # FrameShift Privacy Policy
 
-**Last updated: November 24, 2026**
+**Last updated: December 17, 2026**
 
 FrameShift is designed to work entirely on your device. This policy explains exactly what that means.
 
@@ -12,14 +12,14 @@ The app makes one kind of network request: on launch it downloads the list of cu
 
 ## Camera Access
 
-FrameShift requests camera access to show the live viewfinder and to capture photos and videos. The video recorder requests microphone access for sound. When you stop recording, FrameShift saves the video to Apple Photos and removes its temporary copy after saving or discarding it. Camera frames are analyzed on-device (using Apple's Vision framework) to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo or video.
+FrameShift requests camera access to show the live viewfinder and to capture photos and videos. The video recorder requests microphone access for sound. When you stop recording, FrameShift saves the video to Apple Photos and removes its temporary copy after saving or discarding it. When you choose Scan QR Code, FrameShift decodes the result on your device. Copy places it on the system clipboard. Open Website sends the selected link to your browser. Camera frames are analyzed on-device (using Apple's Vision framework) to draw framing guides — this analysis never leaves your device, and frames are not stored unless you deliberately capture a photo or video.
 
 ## Photo Library Access
 
-FrameShift requests two separate, limited permissions:
+FrameShift uses the system picker and requests Photos permissions as needed.
 
 - **Importing reference photos**: handled through Apple's system photo picker, which runs outside of FrameShift's process. FrameShift only ever receives the specific photos you choose to import — it never receives broad access to your photo library.
-- **Saving your photos**: FrameShift saves the photos you take to your camera roll. This is "add-only" access — FrameShift cannot read, browse, or modify the rest of your photo library.
+- **Saving photos and videos** uses add-only access to your camera roll. This permission does not allow FrameShift to browse your library.
 - **Deleting your photos**: if you choose Delete on a photo you took in FrameShift, iOS asks you to allow photo library access and then to confirm the deletion. FrameShift uses this access only to delete the specific photos it saved for you (they go to Recently Deleted); it never reads, browses, or uploads the rest of your library.
 
 ## On-Device Processing
