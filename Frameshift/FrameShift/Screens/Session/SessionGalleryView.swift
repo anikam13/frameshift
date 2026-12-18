@@ -26,6 +26,9 @@ struct SessionGalleryView: View {
     @State private var dragSelects = true
     @State private var dragBaseline: Set<UUID> = []
     @State private var dragDecided = false
+    /// Resets on cancel too (the scroll view taking the touch never calls
+    /// `onEnded`), so a stale anchor can't turn the next scroll into a selection.
+    @GestureState private var dragLive = false
 
     struct ViewerRequest: Identifiable {
         let id = UUID()
@@ -85,6 +88,9 @@ struct SessionGalleryView: View {
                 }
                 .accessibilityIdentifier("sessionGalleryGrid")
                 .scrollDisabled(dragAnchor != nil)
+                .onChange(of: dragLive) { _, live in
+                    if !live { endDragSelect() }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -213,12 +219,14 @@ struct SessionGalleryView: View {
 
     private var dragSelect: some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .named("sessionGrid"))
+            .updating($dragLive) { _, live, _ in live = true }
             .onChanged { value in
                 if !dragDecided {
                     dragDecided = true
-                    // Mostly-vertical starts are scrolls, not selections.
+                    // Only a clearly sideways start selects; anything near
+                    // vertical or diagonal is a scroll.
                     let t = value.translation
-                    guard abs(t.width) > abs(t.height),
+                    guard abs(t.width) > abs(t.height) * 2,
                           let start = itemIndex(at: value.startLocation) else { return }
                     dragAnchor = start
                     dragBaseline = selectedIDs
@@ -236,10 +244,12 @@ struct SessionGalleryView: View {
                     UISelectionFeedbackGenerator().selectionChanged()
                 }
             }
-            .onEnded { _ in
-                dragAnchor = nil
-                dragDecided = false
-            }
+            .onEnded { _ in endDragSelect() }
+    }
+
+    private func endDragSelect() {
+        dragAnchor = nil
+        dragDecided = false
     }
 
     private func itemIndex(at point: CGPoint) -> Int? {

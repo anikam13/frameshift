@@ -73,6 +73,41 @@ final class FrameShiftUITests: XCTestCase {
     }
 
     @MainActor
+    func testScrollingInSelectModeSelectsNothing() {
+        let app = launch(session: true)
+        let resume = app.buttons["Resume Camera"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        resume.tap()
+        let thumbnail = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Photos from this session")
+        ).firstMatch
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 5))
+        thumbnail.tap()
+        let select = app.buttons["Select"]
+        XCTAssertTrue(select.waitForExistence(timeout: 5))
+        select.tap()
+        let grid = app.scrollViews["sessionGalleryGrid"]
+        let selected = grid.descendants(matching: .any)
+            .matching(NSPredicate(format: "isSelected == true"))
+
+        // Straight and slightly diagonal scrolls that start on tiles.
+        grid.swipeUp()
+        grid.swipeDown()
+        let start = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.6))
+        start.press(forDuration: 0.05,
+                    thenDragTo: grid.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.25)))
+        start.press(forDuration: 0.05,
+                    thenDragTo: grid.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.2)))
+        XCTAssertEqual(selected.count, 0)
+
+        // A clearly sideways drag across a row still selects.
+        let rowStart = grid.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.1))
+        rowStart.press(forDuration: 0.05,
+                       thenDragTo: grid.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.1)))
+        XCTAssertGreaterThan(selected.count, 0)
+    }
+
+    @MainActor
     func testLaunchesToGalleryHome() throws {
         let app = launch()
         XCTAssertTrue(app.staticTexts["FrameShift"].waitForExistence(timeout: 5))
