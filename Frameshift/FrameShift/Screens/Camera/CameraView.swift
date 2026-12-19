@@ -65,6 +65,9 @@ struct CameraView: View {
             .onChange(of: appState.selectedTab) { _, _ in
                 vm.setCameraModeActive(isCameraMode)
             }
+            .onChange(of: appState.cameraWarmUpRequest) { _, _ in
+                vm.warmUpFromGallery()
+            }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
                 appState.isCameraFeedSettled = settled
                 if settled { feedHasSettledOnce = true }

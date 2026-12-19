@@ -130,7 +130,9 @@ FrameShift/                                 // workspace root
   the camera — the camera stays mounted so `ViewfinderView` is never rebuilt
   (re-attaching the preview layer inside a layout pass hangs the main thread).
 - Launch: always the gallery home; the camera session starts underneath so it's
-  warm on Recreate / Resume Camera (D-2). An empty library seeds the bundled samples (Explore).
+  warm on Recreate / Resume Camera (D-2). After `galleryCameraIdleLimit` (3 min)
+  on the gallery it stops; a reference preview opening or returning to the
+  camera restarts it (lens/zoom kept). An empty library seeds the bundled samples (Explore).
 - Gallery home: header (Resume Camera, `+` import, `⋯` → Settings / How to Use),
   "Recents" quick row, Explore/Yours switch + chips (Women / Men toggle, then
   composition), 2-column grid with a heart (favorite) on every tile. Tap → full-bleed

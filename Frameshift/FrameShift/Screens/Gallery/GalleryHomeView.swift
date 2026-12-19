@@ -126,6 +126,7 @@ struct GalleryHomeView: View {
         .task(id: tourTrigger) { await startTourIfNeeded() }
         // Tour step 1 is completed by tapping the spotlighted sample.
         .onChange(of: preview?.id) { _, id in
+            if id != nil { appState.cameraWarmUpRequest += 1 }
             if id != nil, tourStep == 0 { tourStep = 1 }
         }
         .onChange(of: picks) { _, items in

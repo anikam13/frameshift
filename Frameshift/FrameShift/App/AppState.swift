@@ -36,6 +36,9 @@ class AppState: ObservableObject {
     /// Mirrors `CameraViewModel.isFeedSettled` for the Recreate scan, which
     /// can be hosted outside the camera (the preview cover).
     @Published var isCameraFeedSettled = false
+    /// Bumped when a reference preview opens on the gallery, so a camera
+    /// stopped after long browsing starts again before Recreate.
+    @Published var cameraWarmUpRequest = 0
 
     /// Is this reference's overlay final? True once its cutout is in memory,
     /// or when no cutout is coming (analysis failed). An unanalyzed import

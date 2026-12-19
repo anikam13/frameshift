@@ -29,6 +29,13 @@ class CameraService: NSObject, ObservableObject {
     private var displayZoom: CGFloat = 1
     private var subjectAreaObserver: NSObjectProtocol?
     private var interruptionEndedObserver: NSObjectProtocol?
+    /// Inputs/outputs are in place; a later start only resumes running, so
+    /// the chosen lens (front/back) and zoom survive a stop.
+    /// Mutated on sessionQueue only.
+    nonisolated(unsafe) private var isSessionConfigured = false
+    /// False after stop(): an interruption ending must not restart a session
+    /// that was stopped on purpose. Mutated on sessionQueue only.
+    nonisolated(unsafe) private var wantsRunning = false
 
     /// Set by ViewfinderView. The preview aspect-fills the screen, so it shows only part of
     /// the 4:3 sensor frame; captures are cropped to this layer's visible region so the saved
@@ -110,7 +117,7 @@ class CameraService: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             self.sessionQueue.async {
-                guard !self.session.isRunning else { return }
+                guard self.wantsRunning, !self.session.isRunning else { return }
                 self.session.startRunning()
                 DispatchQueue.main.async { self.isRunning = self.session.isRunning }
             }
@@ -118,7 +125,14 @@ class CameraService: NSObject, ObservableObject {
     }
 
     private func setupSession() {
+        wantsRunning = true
         guard !session.isRunning else { return }
+        if isSessionConfigured {
+            session.startRunning()
+            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            return
+        }
+        isSessionConfigured = true
 
         resolveBackDevice()
         let ultraWideAvailable = hasUltraWide
@@ -186,8 +200,9 @@ class CameraService: NSObject, ObservableObject {
             return
         }
         #endif
-        guard session.isRunning else { return }
         sessionQueue.async {
+            self.wantsRunning = false
+            guard self.session.isRunning else { return }
             self.session.stopRunning()
             DispatchQueue.main.async { self.isRunning = false }
         }
