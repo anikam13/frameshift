@@ -669,8 +669,8 @@ private struct SourceSwitch: View {
                     .frame(width: segment)
                     .offset(x: progress * segment)
                 HStack(spacing: 0) {
-                    segmentButton("Explore", .explore, emphasized: progress < 0.5)
-                    segmentButton("Yours", .yours, emphasized: progress >= 0.5)
+                    segmentButton("Explore", .explore, emphasis: 1 - yoursEmphasis)
+                    segmentButton("Yours", .yours, emphasis: yoursEmphasis)
                 }
             }
         }
@@ -679,15 +679,33 @@ private struct SourceSwitch: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color(.systemGray6)))
     }
 
-    private func segmentButton(_ title: String, _ value: GalleryHomeView.Source, emphasized: Bool) -> some View {
+    /// 0 = Explore emphasized, 1 = Yours; eases across the middle of the
+    /// thumb's travel so both labels change weight the same way.
+    private var yoursEmphasis: CGFloat {
+        let x = min(max((progress - 0.25) / 0.5, 0), 1)
+        return x * x * (3 - 2 * x)
+    }
+
+    /// Font weight can't animate, so a regular and a bold copy cross-fade
+    /// (centered, so the wider bold grows evenly from the middle).
+    private func segmentButton(_ title: String, _ value: GalleryHomeView.Source, emphasis: CGFloat) -> some View {
         Button {
             onSelect(value)
         } label: {
-            Text(title)
-                .font(.system(.subheadline, weight: emphasized ? .bold : .regular))
-                .foregroundStyle(emphasized ? Color.primary : Color.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
+            ZStack {
+                Text(title)
+                    .font(.system(.subheadline, weight: .regular))
+                    .foregroundStyle(Color.secondary)
+                    .opacity(1 - emphasis)
+                Text(title)
+                    .font(.system(.subheadline, weight: .bold))
+                    .foregroundStyle(Color.primary)
+                    .opacity(emphasis)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selection == value ? .isSelected : [])
