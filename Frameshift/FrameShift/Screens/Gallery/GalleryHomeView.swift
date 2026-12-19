@@ -33,6 +33,26 @@ struct GalleryHomeView: View {
     @State private var isPaging = false
     /// A sideways drag that started on a tile must not also open it.
     @State private var suppressTileTap = false
+    /// Where the grid sits in the scroll view, read without re-rendering.
+    @State private var scrollMetrics = ScrollMetrics()
+    /// How far the grid's top is scrolled under the pinned switch when a
+    /// page starts; the incoming grid is pushed down by this much so it
+    /// slides in from its top, right under the switch.
+    @State private var incomingInset: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 0
+    @State private var pinnedHeight: CGFloat = 0
+
+    /// Plain reference box: updated every scroll frame without invalidating
+    /// the view (only read when a page starts).
+    private final class ScrollMetrics {
+        var gridTop: CGFloat = 0
+        var pinnedHeight: CGFloat = 0
+        /// Grid rows hidden under the pinned switch (0 until it pins).
+        var hiddenGridTop: CGFloat { max(0, pinnedHeight - gridTop) }
+    }
+
+    private static let scrollSpace = "galleryScroll"
+    private static let gridTopID = "galleryGridTop"
 
     /// The photos the preview pages through, the one it opens on, and (for
     /// a fresh import) which one shows the preparing / added toast.
@@ -75,18 +95,27 @@ struct GalleryHomeView: View {
     private var screen: some View {
         VStack(spacing: 0) {
             header
-            ScrollView {
-                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    quickRow
-                    Section {
-                        pagedGrid
-                    } header: {
-                        pinnedControls
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        quickRow
+                        // Scrolling here pins the switch with the grid's
+                        // first row right under it.
+                        Color.clear.frame(height: 0).id(Self.gridTopID)
+                        Section {
+                            pagedGrid(proxy)
+                        } header: {
+                            pinnedControls(proxy)
+                        }
                     }
                 }
+                .coordinateSpace(name: Self.scrollSpace)
+                .scrollIndicators(.hidden)
+                .scrollDisabled(pageDragIsHorizontal == true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                    viewportHeight = $0
+                }
             }
-            .scrollIndicators(.hidden)
-            .scrollDisabled(pageDragIsHorizontal == true)
         }
         .background(Color(.systemBackground).ignoresSafeArea())
         .overlayPreferenceValue(TourAnchorKey.self) { anchors in
@@ -282,9 +311,9 @@ struct GalleryHomeView: View {
 
     // MARK: Pinned switch + chips
 
-    private var pinnedControls: some View {
+    private func pinnedControls(_ proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
-            SourceSwitch(selection: source, progress: pageProgress) { switchSource(to: $0) }
+            SourceSwitch(selection: source, progress: pageProgress) { switchSource(to: $0, proxy: proxy) }
                 .padding(.horizontal, 16)
             // Explore's chips (62pt row) fold away with the page drag
             // instead of vanishing at the end of it, so the grid never jumps.
@@ -298,6 +327,10 @@ struct GalleryHomeView: View {
         }
         .padding(.top, appState.quickAccessReferences.isEmpty ? 8 : 0)
         .background(Color(.systemBackground))
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            scrollMetrics.pinnedHeight = height
+            if abs(height - pinnedHeight) > 0.5 { pinnedHeight = height }
+        }
     }
 
     private var availableFilters: [CompositionFilter] {
@@ -339,23 +372,39 @@ struct GalleryHomeView: View {
 
     /// The current grid follows a sideways drag, with the other source's grid
     /// riding alongside; past a third of the width (or a flick) it pages.
-    private var pagedGrid: some View {
+    ///
+    /// When the grid is scrolled under the pinned switch, the incoming grid
+    /// starts at its own top (just under the switch) rather than at the
+    /// outgoing grid's scroll depth, and the scroll view is moved to match
+    /// once the page lands, so nothing jumps.
+    private func pagedGrid(_ proxy: ScrollViewProxy) -> some View {
         let width = UIScreen.main.bounds.width
         let other: Source = source == .explore ? .yours : .explore
         let otherSide: CGFloat = source == .explore ? 1 : -1
+        // Short grids (an empty Yours) still take the swipe below them, and
+        // any grid can fill the screen under the pinned switch, so landing
+        // a page at its top never runs past the end of the content.
+        let minHeight = max(UIScreen.main.bounds.height * 0.6, viewportHeight - pinnedHeight)
         return grid(source, isMain: true)
-            // Short grids (an empty Yours) still take the swipe below them.
-            .frame(minHeight: UIScreen.main.bounds.height * 0.6, alignment: .top)
+            .frame(minHeight: minHeight, alignment: .top)
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .named(Self.scrollSpace)).minY
+            } action: {
+                scrollMetrics.gridTop = $0
+            }
             .offset(x: pageOffset)
             .overlay(alignment: .top) {
                 if pageOffset != 0 {
                     grid(other, isMain: false)
+                        // Padding, not offset, so its lazy rows load for
+                        // where it's actually drawn.
+                        .padding(.top, incomingInset)
                         .offset(x: pageOffset + otherSide * width)
                         .allowsHitTesting(false)
                 }
             }
-            .simultaneousGesture(pageDrag(width: width), including: tourStep == nil ? .all : .subviews)
+            .simultaneousGesture(pageDrag(width: width, proxy: proxy), including: tourStep == nil ? .all : .subviews)
     }
 
     /// 0 = Explore, 1 = Yours; drives the switch's thumb during a drag.
@@ -365,13 +414,16 @@ struct GalleryHomeView: View {
         return min(max(base - pageOffset / width, 0), 1)
     }
 
-    private func pageDrag(width: CGFloat) -> some Gesture {
+    private func pageDrag(width: CGFloat, proxy: ScrollViewProxy) -> some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
                 guard !isPaging else { return }
                 let t = value.translation
                 if pageDragIsHorizontal == nil {
                     pageDragIsHorizontal = abs(t.width) > abs(t.height) * 1.3
+                    if pageDragIsHorizontal == true {
+                        incomingInset = scrollMetrics.hiddenGridTop
+                    }
                 }
                 guard pageDragIsHorizontal == true else { return }
                 suppressTileTap = true
@@ -391,9 +443,9 @@ struct GalleryHomeView: View {
                 let travel = value.translation.width
                 let flick = value.predictedEndTranslation.width
                 if source == .explore, travel < -width * 0.3 || flick < -width * 0.6 {
-                    switchSource(to: .yours)
+                    switchSource(to: .yours, proxy: proxy)
                 } else if source == .yours, travel > width * 0.3 || flick > width * 0.6 {
-                    switchSource(to: .explore)
+                    switchSource(to: .explore, proxy: proxy)
                 } else {
                     withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
                 }
@@ -402,14 +454,16 @@ struct GalleryHomeView: View {
 
     /// Slides the current grid out and the other in (tap or drag), then
     /// swaps which one is "current" with nothing visibly changing.
-    private func switchSource(to target: Source) {
+    private func switchSource(to target: Source, proxy: ScrollViewProxy) {
         guard target != source, !isPaging else { return }
         let width = UIScreen.main.bounds.width
         isPaging = true
         if pageOffset == 0 {
             // Tap: start from rest with the neighbour just off-screen.
+            incomingInset = scrollMetrics.hiddenGridTop
             pageOffset = target == .yours ? -0.001 : 0.001
         }
+        let landsAtTop = incomingInset > 0
         withAnimation(.spring(duration: 0.32, bounce: 0)) {
             pageOffset = target == .yours ? -width : width
         } completion: {
@@ -418,7 +472,11 @@ struct GalleryHomeView: View {
             withTransaction(transaction) {
                 source = target
                 pageOffset = 0
+                // The incoming grid was drawn from its top under the
+                // switch; scroll so the real one sits exactly there.
+                if landsAtTop { proxy.scrollTo(Self.gridTopID, anchor: .top) }
             }
+            incomingInset = 0
             isPaging = false
         }
     }
