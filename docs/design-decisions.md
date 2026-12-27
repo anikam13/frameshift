@@ -51,7 +51,10 @@ Every fresh launch → the gallery home. *(Revised 2026-11-18: previously a
 returning user went straight to the camera.)* The camera stays mounted under
 the gallery and starts its session at launch, so it's already warm when the
 user taps Recreate / Resume Camera. A brief interruption restores the current
-view/session.
+view/session. *(Revised 2026-12-19: after 3 min on the gallery the session
+stops — green camera dot, battery — and keeps its lens/zoom; opening a
+reference preview or returning to the camera starts it again. Normal use
+stays warm.)*
 
 **D-3 · Settings live in the gallery header only** — `approved`
 Not in the camera menu.

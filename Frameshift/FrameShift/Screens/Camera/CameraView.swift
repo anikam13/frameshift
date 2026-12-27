@@ -74,6 +74,9 @@ struct CameraView: View {
                 if !isCameraMode { recorder.stop(); endQR() }
                 vm.setCameraModeActive(isCameraMode)
             }
+            .onChange(of: appState.cameraWarmUpRequest) { _, _ in
+                vm.warmUpFromGallery()
+            }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
                 if settled { feedHasSettledOnce = true }
             }

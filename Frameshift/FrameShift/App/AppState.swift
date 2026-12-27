@@ -62,6 +62,8 @@ class AppState: ObservableObject {
     /// holds the overlay back until it lands so the person isn't shown twice.
     @Published var morphReferenceID: UUID?
     var isRecreateMorphInFlight: Bool { morphReferenceID != nil }
+    /// Opening a preview warms up the camera after long gallery browsing.
+    @Published var cameraWarmUpRequest = 0
     /// Quick-row Recreate: the camera hosts the morph above the gallery.
     @Published var recreateMorph: RecreateMorphRequest?
 
