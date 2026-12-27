@@ -127,12 +127,12 @@ final class FrameShiftUITests: XCTestCase {
     }
 
     @MainActor
-    func testSwitchingFromScrolledExploreShowsFirstImport() {
+    func testSwipingFromScrolledExploreShowsFirstImport() {
         let app = launch()
         let yours = app.buttons["Yours"]
         XCTAssertTrue(yours.waitForExistence(timeout: 5))
         app.swipeUp()
-        yours.tap()
+        app.swipeLeft()
         let firstImport = element(app, "Your reference")
         XCTAssertTrue(firstImport.waitForExistence(timeout: 5))
         XCTAssertTrue(firstImport.wait(for: \.isHittable, toEqual: true, timeout: 3))
@@ -164,8 +164,11 @@ final class FrameShiftUITests: XCTestCase {
     @MainActor
     func testSettingsAndStorage() throws {
         let app = launch()
-        XCTAssertTrue(app.buttons["More"].waitForExistence(timeout: 5))
-        app.buttons["More"].tap()
+        // iOS 18 also exposes a nested More button under the camera menu.
+        let menus = app.buttons.matching(identifier: "More")
+        XCTAssertTrue(menus.firstMatch.waitForExistence(timeout: 5))
+        let galleryMenu = try XCTUnwrap(menus.allElementsBoundByIndex.first { $0.isHittable })
+        galleryMenu.tap()
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.staticTexts["Permissions"].waitForExistence(timeout: 3))
         app.buttons["Storage"].tap()
