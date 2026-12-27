@@ -20,6 +20,9 @@ struct ReferencePhoto: Identifiable {
     /// Times this reference was made active in the camera. Ranks "recent".
     var useCount: Int = 0
     var lastUsedAt: Date?
+    /// Imports only: categories the user set from the long-press menu.
+    /// nil = automatic (`CompositionFilter.automatic(for: spec)`).
+    var userCategories: Set<CompositionFilter>?
 
     init(image: UIImage, bundledAssetName: String? = nil) {
         self.id = UUID()
@@ -41,7 +44,8 @@ struct ReferencePhoto: Identifiable {
         bundledAssetName: String? = nil,
         isFavorite: Bool = false,
         useCount: Int = 0,
-        lastUsedAt: Date? = nil
+        lastUsedAt: Date? = nil,
+        userCategories: Set<CompositionFilter>? = nil
     ) {
         self.id = id
         self.image = image
@@ -53,6 +57,7 @@ struct ReferencePhoto: Identifiable {
         self.isFavorite = isFavorite
         self.useCount = useCount
         self.lastUsedAt = lastUsedAt
+        self.userCategories = userCategories
     }
 
     /// Curated (bundled) photos belong to Explore; everything else to Yours.

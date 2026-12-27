@@ -157,6 +157,12 @@ class CameraViewModel: ObservableObject {
     /// holds full-resolution bytes).
     private var inflightBurstCaptures = 0
     private var foregroundObserver: NSObjectProtocol?
+    /// The camera keeps running under the gallery so Recreate is instant,
+    /// but stops after this long of browsing (green dot, battery). Opening a
+    /// reference preview or returning to the camera starts it again.
+    static let galleryCameraIdleLimit: Duration = .seconds(3 * 60)
+    private var galleryIdleTask: Task<Void, Never>?
+    private var isPausedForGallery = false
     private var pinchBaseZoom: CGFloat?
     private var lastFocusPoint: CGPoint?
     private var dragBaseBias: CGFloat?
@@ -238,6 +244,8 @@ class CameraViewModel: ObservableObject {
         observeCamera()
         observeForeground()
         wireVideoFrames()
+        // Launch lands on the gallery; returning to the camera cancels this.
+        if !cameraModeActive { scheduleGalleryIdleStop() }
     }
 
     /// "Continue" on the camera-access explanation: shows the system prompt.
@@ -246,6 +254,8 @@ class CameraViewModel: ObservableObject {
     }
 
     func onDisappear() {
+        galleryIdleTask?.cancel()
+        isPausedForGallery = false
         camera.onVideoFrame = nil
         camera.stop()
         motion.stop()
@@ -264,12 +274,15 @@ class CameraViewModel: ObservableObject {
         guard cameraModeActive != active else { return }
         cameraModeActive = active
         if active {
+            galleryIdleTask?.cancel()
+            resumeIfPausedForGallery()
             levelHapticFired = false
             allClearHapticFired = false
             motion.start()
             restartAdaptation()   // re-entering the camera is a new guidance phase
         } else {
             motion.stop()
+            scheduleGalleryIdleStop()
             activeTip = nil
             activeTipKind = nil
             isSubjectDetected = false
@@ -278,6 +291,30 @@ class CameraViewModel: ObservableObject {
             // against a stale subject.
             liveDetection = nil
         }
+    }
+
+    /// A reference preview opened on the gallery: the user may Recreate
+    /// next, so have the feed running and give browsing a fresh window.
+    func warmUpFromGallery() {
+        guard !cameraModeActive else { return }
+        resumeIfPausedForGallery()
+        scheduleGalleryIdleStop()
+    }
+
+    private func scheduleGalleryIdleStop() {
+        galleryIdleTask?.cancel()
+        galleryIdleTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.galleryCameraIdleLimit)
+            guard let self, !Task.isCancelled, !self.cameraModeActive else { return }
+            self.isPausedForGallery = true
+            self.camera.stop()
+        }
+    }
+
+    private func resumeIfPausedForGallery() {
+        guard isPausedForGallery else { return }
+        isPausedForGallery = false
+        camera.configure()
     }
 
     func setLiveVisionSuspended(_ suspended: Bool) {
@@ -419,14 +456,18 @@ class CameraViewModel: ObservableObject {
     /// photo completion (full-quality processing can take ~1s). Processing
     /// runs in the background while the user keeps shooting.
     func capturePhoto(completion: @escaping (UIImage?) -> Void) {
-        guard inflightTapCaptures < 4 else { return }
+        guard inflightTapCaptures < 4 else {
+            showCaptureFailureNotice()
+            completion(nil)
+            return
+        }
         inflightTapCaptures += 1
         shutterHaptic.impactOccurred()
         triggerShutterBlink()
         shutterHaptic.prepare()
-        camera.capturePhoto(flashMode: flashMode) { [weak self] image in
+        camera.capturePhoto(flashMode: flashMode, prioritization: .balanced) { [weak self] image in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self else { completion(image); return }
                 self.inflightTapCaptures = max(0, self.inflightTapCaptures - 1)
                 if image == nil { self.showCaptureFailureNotice() }
                 completion(image)
@@ -443,7 +484,7 @@ class CameraViewModel: ObservableObject {
     /// prioritization skips Deep Fusion, both matching the native burst.
     /// Ticks are skipped while the in-flight cap is reached so a slow photo
     /// pipeline degrades to its real rate instead of queueing unboundedly.
-    func startBurst(onPhoto: @escaping (UIImage) -> Void) {
+    func startBurst(onPhoto: @escaping (UIImage, Date, CaptureBackgroundTime) -> Void) {
         guard burstTask == nil else { return }
         isBursting = true
         burstCount = 0
@@ -455,13 +496,16 @@ class CameraViewModel: ObservableObject {
                 // stutter. The tick gives a steady 10 Hz rhythm.
                 self.triggerShutterBlink()
                 if self.inflightBurstCaptures < 3 {
+                    let timestamp = Date()
+                    let background = CaptureBackgroundTime()
                     self.inflightBurstCaptures += 1
                     self.camera.capturePhoto(flashMode: .off, prioritization: .speed) { [weak self] image in
-                        guard let self else { return }
-                        self.inflightBurstCaptures = max(0, self.inflightBurstCaptures - 1)
-                        guard let image else { return }
-                        self.burstCount += 1
-                        onPhoto(image)
+                        if let self {
+                            self.inflightBurstCaptures = max(0, self.inflightBurstCaptures - 1)
+                        }
+                        guard let image else { background.finish(); return }
+                        self?.burstCount += 1
+                        onPhoto(image, timestamp, background)
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -701,7 +745,11 @@ class CameraViewModel: ObservableObject {
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.camera.configure()
+            // The observer runs on the main queue. Keep an idle gallery paused.
+            MainActor.assumeIsolated {
+                guard let self, !self.isPausedForGallery else { return }
+                self.camera.configure()
+            }
         }
     }
 

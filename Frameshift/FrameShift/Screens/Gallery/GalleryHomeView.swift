@@ -3,7 +3,7 @@ import PhotosUI
 
 /// The gallery home (Paper page "02 · Discovery"). Compact FrameShift
 /// wordmark with Resume Camera, `+` import and `⋯`; one merged favorites +
-/// recent row; an Explore / Yours switch; Explore composition chips; and a
+/// recent row; an Explore / Yours switch; composition chips; and a
 /// 2-column photo grid. The switch and chips stay pinned while the quick row
 /// scrolls away. Follows the system appearance (the camera is always dark).
 struct GalleryHomeView: View {
@@ -15,6 +15,8 @@ struct GalleryHomeView: View {
 
     @State private var source: Source = .explore
     @State private var filter: CompositionFilter = .all
+    /// Yours keeps its own chip selection.
+    @State private var yoursFilter: CompositionFilter = .all
     /// Explore's Women / Men toggle; nil = everyone.
     @State private var subject: SampleReferencePack.Subject?
     @State private var picks: [PhotosPickerItem] = []
@@ -30,9 +32,36 @@ struct GalleryHomeView: View {
     /// moved, and whether this drag turned out to be horizontal.
     @State private var pageOffset: CGFloat = 0
     @State private var pageDragIsHorizontal: Bool?
+    /// True only while the page drag is live. Unlike `onEnded`, a
+    /// `@GestureState` also resets when the system *cancels* the drag (a
+    /// tile's context-menu press, the scroll view taking the touch) — without
+    /// it a cancelled drag left the scroll view disabled for good.
+    @GestureState private var pageDragLive = false
+    /// iOS 18+: the UIKit sideways pan (`HorizontalPagePan`) is live.
+    @State private var pagePanLive = false
     @State private var isPaging = false
     /// A sideways drag that started on a tile must not also open it.
     @State private var suppressTileTap = false
+    /// Where the grid sits in the scroll view, read without re-rendering.
+    @State private var scrollMetrics = ScrollMetrics()
+    /// How far the grid's top is scrolled under the pinned switch when a
+    /// page starts; the incoming grid is pushed down by this much so it
+    /// slides in from its top, right under the switch.
+    @State private var incomingInset: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 0
+    @State private var pinnedHeight: CGFloat = 0
+
+    /// Plain reference box: updated every scroll frame without invalidating
+    /// the view (only read when a page starts).
+    private final class ScrollMetrics {
+        var gridTop: CGFloat = 0
+        var pinnedHeight: CGFloat = 0
+        /// Grid rows hidden under the pinned switch (0 until it pins).
+        var hiddenGridTop: CGFloat { max(0, pinnedHeight - gridTop) }
+    }
+
+    private static let scrollSpace = "galleryScroll"
+    private static let gridTopID = "galleryGridTop"
 
     /// The photos the preview pages through, the one it opens on, and (for
     /// a fresh import) which one shows the preparing / added toast.
@@ -60,9 +89,18 @@ struct GalleryHomeView: View {
                 .filter(filter.matches)
                 .filter { photo in
                     guard let subject else { return true }
-                    return photo.bundledAssetName.flatMap(CuratedCatalog.subject(for:)) == subject
+                    return photo.bundledAssetName.flatMap { CuratedCatalog.subject(for: $0) } == subject
                 }
-        case .yours:   return appState.importedReferences
+        case .yours:
+            return appState.importedReferences.filter(activeFilter(.yours).matches)
+        }
+    }
+
+    /// A Yours chip that no longer has photos (removed or retagged) falls back to All.
+    private func activeFilter(_ source: Source) -> CompositionFilter {
+        switch source {
+        case .explore: return filter
+        case .yours:   return availableFilters(.yours).contains(yoursFilter) ? yoursFilter : .all
         }
     }
 
@@ -75,18 +113,27 @@ struct GalleryHomeView: View {
     private var screen: some View {
         VStack(spacing: 0) {
             header
-            ScrollView {
-                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    quickRow
-                    Section {
-                        pagedGrid
-                    } header: {
-                        pinnedControls
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        quickRow
+                        // Scrolling here pins the switch with the grid's
+                        // first row right under it.
+                        Color.clear.frame(height: 0).id(Self.gridTopID)
+                        Section {
+                            pagedGrid(proxy)
+                        } header: {
+                            pinnedControls(proxy)
+                        }
                     }
                 }
+                .coordinateSpace(name: Self.scrollSpace)
+                .scrollIndicators(.hidden)
+                .scrollDisabled((pageDragLive || pagePanLive) && pageDragIsHorizontal == true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                    viewportHeight = $0
+                }
             }
-            .scrollIndicators(.hidden)
-            .scrollDisabled(pageDragIsHorizontal == true)
         }
         .background(Color(.systemBackground).ignoresSafeArea())
         .overlayPreferenceValue(TourAnchorKey.self) { anchors in
@@ -97,6 +144,7 @@ struct GalleryHomeView: View {
         .task(id: tourTrigger) { await startTourIfNeeded() }
         // Tour step 1 is completed by tapping the spotlighted sample.
         .onChange(of: preview?.id) { _, id in
+            if id != nil { appState.cameraWarmUpRequest += 1 }
             if id != nil, tourStep == 0 { tourStep = 1 }
         }
         .onChange(of: picks) { _, items in
@@ -282,39 +330,60 @@ struct GalleryHomeView: View {
 
     // MARK: Pinned switch + chips
 
-    private var pinnedControls: some View {
+    private func pinnedControls(_ proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
-            SourceSwitch(selection: source, progress: pageProgress) { switchSource(to: $0) }
+            SourceSwitch(selection: source, progress: pageProgress) { switchSource(to: $0, proxy: proxy) }
                 .padding(.horizontal, 16)
-            // Explore's chips (62pt row) fold away with the page drag
-            // instead of vanishing at the end of it, so the grid never jumps.
+            // Each page's chips cross-fade with the page drag. Yours folds
+            // its row away (62pt → 20pt) while it has no categories yet, so
+            // the grid never jumps at the end of a drag.
             let explore = 1 - pageProgress
-            chips
-                .frame(height: 20 + 42 * explore, alignment: .top)
-                .clipped()
-                .opacity(max(0, explore * 1.6 - 0.6))
-                .allowsHitTesting(explore > 0.5)
-                .accessibilityHidden(explore < 0.5)
+            let yours = pageProgress
+            let yoursHasChips = availableFilters(.yours).count > 1
+            ZStack(alignment: .topLeading) {
+                chips(.explore)
+                    .opacity(max(0, explore * 1.6 - 0.6))
+                    .allowsHitTesting(explore > 0.5)
+                    .accessibilityHidden(explore < 0.5)
+                if yoursHasChips {
+                    chips(.yours)
+                        .opacity(max(0, yours * 1.6 - 0.6))
+                        .allowsHitTesting(yours > 0.5)
+                        .accessibilityHidden(yours < 0.5)
+                }
+            }
+            .frame(height: 20 + 42 * (explore + (yoursHasChips ? yours : 0)), alignment: .top)
+            .clipped()
         }
         .padding(.top, appState.quickAccessReferences.isEmpty ? 8 : 0)
         .background(Color(.systemBackground))
-    }
-
-    private var availableFilters: [CompositionFilter] {
-        CompositionFilter.allCases.filter { option in
-            option == .all || appState.curatedReferences.contains(where: option.matches)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            scrollMetrics.pinnedHeight = height
+            if abs(height - pinnedHeight) > 0.5 { pinnedHeight = height }
         }
     }
 
-    private var chips: some View {
+    /// Only categories that have at least one photo on that page.
+    private func availableFilters(_ source: Source) -> [CompositionFilter] {
+        let refs = source == .explore ? appState.curatedReferences : appState.importedReferences
+        return CompositionFilter.allCases.filter { option in
+            option == .all || refs.contains(where: option.matches)
+        }
+    }
+
+    private func chips(_ source: Source) -> some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                SubjectToggle(selection: $subject)
-                Divider().frame(height: 20)
-                ForEach(availableFilters, id: \.self) { option in
-                    let selected = option == filter
+                if source == .explore {
+                    SubjectToggle(selection: $subject)
+                    Divider().frame(height: 20)
+                }
+                ForEach(availableFilters(source), id: \.self) { option in
+                    let selected = option == activeFilter(source)
                     Button {
-                        withAnimation(.easeOut(duration: 0.15)) { filter = option }
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            if source == .explore { filter = option } else { yoursFilter = option }
+                        }
                     } label: {
                         Text(option.title)
                             .font(.system(.footnote, weight: .medium))
@@ -339,23 +408,71 @@ struct GalleryHomeView: View {
 
     /// The current grid follows a sideways drag, with the other source's grid
     /// riding alongside; past a third of the width (or a flick) it pages.
-    private var pagedGrid: some View {
+    ///
+    /// When the grid is scrolled under the pinned switch, the incoming grid
+    /// starts at its own top (just under the switch) rather than at the
+    /// outgoing grid's scroll depth, and the scroll view is moved to match
+    /// once the page lands, so nothing jumps.
+    private func pagedGrid(_ proxy: ScrollViewProxy) -> some View {
         let width = UIScreen.main.bounds.width
         let other: Source = source == .explore ? .yours : .explore
         let otherSide: CGFloat = source == .explore ? 1 : -1
+        // Short grids (an empty Yours) still take the swipe below them, and
+        // any grid can fill the screen under the pinned switch, so landing
+        // a page at its top never runs past the end of the content.
+        let minHeight = max(UIScreen.main.bounds.height * 0.6, viewportHeight - pinnedHeight)
         return grid(source, isMain: true)
-            // Short grids (an empty Yours) still take the swipe below them.
-            .frame(minHeight: UIScreen.main.bounds.height * 0.6, alignment: .top)
+            .frame(minHeight: minHeight, alignment: .top)
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .named(Self.scrollSpace)).minY
+            } action: {
+                scrollMetrics.gridTop = $0
+            }
             .offset(x: pageOffset)
             .overlay(alignment: .top) {
                 if pageOffset != 0 {
                     grid(other, isMain: false)
+                        // Padding, not offset, so its lazy rows load for
+                        // where it's actually drawn.
+                        .padding(.top, incomingInset)
                         .offset(x: pageOffset + otherSide * width)
                         .allowsHitTesting(false)
                 }
             }
-            .simultaneousGesture(pageDrag(width: width), including: tourStep == nil ? .all : .subviews)
+            .modifier(pageSwipe(width: width, proxy: proxy))
+    }
+
+    /// iOS 18+: a UIKit pan that only *begins* for a sideways motion, so a
+    /// vertical drag that starts on a tile goes straight to the scroll view.
+    /// (A SwiftUI `DragGesture` here, even as a simultaneous gesture, won the
+    /// touch over the scroll view whenever it landed on a tile, and the grid
+    /// only scrolled from the gaps or while it was still moving.)
+    /// iOS 17 keeps the SwiftUI drag.
+    private func pageSwipe(width: CGFloat, proxy: ScrollViewProxy) -> PageSwipeModifier<some Gesture> {
+        PageSwipeModifier(
+            isEnabled: tourStep == nil,
+            legacyDrag: pageDrag(width: width, proxy: proxy),
+            legacyDragLive: pageDragLive,
+            onBegan: {
+                pagePanLive = true
+                if !isPaging {
+                    pageDragIsHorizontal = true
+                    incomingInset = scrollMetrics.hiddenGridTop
+                }
+            },
+            onChanged: { pageDragChanged($0) },
+            onEnded: { translation, predicted in
+                pageDragEnded(translation: translation, predicted: predicted, width: width, proxy: proxy)
+                pagePanLive = false
+                finishPageDrag()
+            },
+            onCancelled: {
+                pagePanLive = false
+                finishPageDrag()
+            },
+            onLegacyDragFinished: { finishPageDrag() }
+        )
     }
 
     /// 0 = Explore, 1 = Yours; drives the switch's thumb during a drag.
@@ -365,51 +482,68 @@ struct GalleryHomeView: View {
         return min(max(base - pageOffset / width, 0), 1)
     }
 
-    private func pageDrag(width: CGFloat) -> some Gesture {
+    private func pageDrag(width: CGFloat, proxy: ScrollViewProxy) -> some Gesture {
         DragGesture(minimumDistance: 12)
-            .onChanged { value in
-                guard !isPaging else { return }
-                let t = value.translation
-                if pageDragIsHorizontal == nil {
-                    pageDragIsHorizontal = abs(t.width) > abs(t.height) * 1.3
-                }
-                guard pageDragIsHorizontal == true else { return }
-                suppressTileTap = true
-                // Nothing beyond Explore (left) or Yours (right): resist.
-                let outward = (source == .explore && t.width > 0) || (source == .yours && t.width < 0)
-                pageOffset = outward ? t.width * 0.2 : t.width
-            }
+            .updating($pageDragLive) { _, live, _ in live = true }
+            .onChanged { pageDragChanged($0.translation) }
             .onEnded { value in
-                defer {
-                    pageDragIsHorizontal = nil
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(250))
-                        suppressTileTap = false
-                    }
-                }
-                guard pageDragIsHorizontal == true, !isPaging else { return }
-                let travel = value.translation.width
-                let flick = value.predictedEndTranslation.width
-                if source == .explore, travel < -width * 0.3 || flick < -width * 0.6 {
-                    switchSource(to: .yours)
-                } else if source == .yours, travel > width * 0.3 || flick > width * 0.6 {
-                    switchSource(to: .explore)
-                } else {
-                    withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
-                }
+                // Cleanup (axis, tap suppression) runs in `finishPageDrag`,
+                // which also covers cancelled drags.
+                pageDragEnded(translation: value.translation, predicted: value.predictedEndTranslation, width: width, proxy: proxy)
             }
+    }
+
+    private func pageDragChanged(_ t: CGSize) {
+        guard !isPaging else { return }
+        if pageDragIsHorizontal == nil {
+            pageDragIsHorizontal = abs(t.width) > abs(t.height) * 1.3
+            if pageDragIsHorizontal == true { incomingInset = scrollMetrics.hiddenGridTop }
+        }
+        guard pageDragIsHorizontal == true else { return }
+        suppressTileTap = true
+        // Nothing beyond Explore (left) or Yours (right): resist.
+        let outward = (source == .explore && t.width > 0) || (source == .yours && t.width < 0)
+        pageOffset = outward ? t.width * 0.2 : t.width
+    }
+
+    private func pageDragEnded(translation: CGSize, predicted: CGSize, width: CGFloat, proxy: ScrollViewProxy) {
+        guard pageDragIsHorizontal == true, !isPaging else { return }
+        let travel = translation.width
+        let flick = predicted.width
+        if source == .explore, travel < -width * 0.3 || flick < -width * 0.6 {
+            switchSource(to: .yours, proxy: proxy)
+        } else if source == .yours, travel > width * 0.3 || flick > width * 0.6 {
+            switchSource(to: .explore, proxy: proxy)
+        } else {
+            withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
+        }
+    }
+
+    /// Runs when the page drag ends *or is cancelled*: clears the axis lock,
+    /// settles a half-dragged grid back, and re-arms tile taps.
+    private func finishPageDrag() {
+        pageDragIsHorizontal = nil
+        if !isPaging, pageOffset != 0 {
+            withAnimation(.spring(duration: 0.3, bounce: 0)) { pageOffset = 0 }
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            if !pageDragLive, !pagePanLive { suppressTileTap = false }
+        }
     }
 
     /// Slides the current grid out and the other in (tap or drag), then
     /// swaps which one is "current" with nothing visibly changing.
-    private func switchSource(to target: Source) {
+    private func switchSource(to target: Source, proxy: ScrollViewProxy) {
         guard target != source, !isPaging else { return }
         let width = UIScreen.main.bounds.width
         isPaging = true
         if pageOffset == 0 {
             // Tap: start from rest with the neighbour just off-screen.
+            incomingInset = scrollMetrics.hiddenGridTop
             pageOffset = target == .yours ? -0.001 : 0.001
         }
+        let landsAtTop = incomingInset > 0
         withAnimation(.spring(duration: 0.32, bounce: 0)) {
             pageOffset = target == .yours ? -width : width
         } completion: {
@@ -418,7 +552,11 @@ struct GalleryHomeView: View {
             withTransaction(transaction) {
                 source = target
                 pageOffset = 0
+                // The incoming grid was drawn from its top under the
+                // switch; scroll so the real one sits exactly there.
+                if landsAtTop { proxy.scrollTo(Self.gridTopID, anchor: .top) }
             }
+            incomingInset = 0
             isPaging = false
         }
     }
@@ -515,11 +653,44 @@ struct GalleryHomeView: View {
             Label("Share", systemImage: "square.and.arrow.up")
         }
         if !photo.isCurated {
+            categoriesMenu(photo)
             Button(role: .destructive) {
                 removeCandidate = photo
             } label: {
                 Label("Remove", systemImage: "trash")
             }
+        }
+    }
+
+    /// Imports: tick categories on or off. Starts from the automatic ones;
+    /// matching them again (or Use Automatic) goes back to automatic.
+    private func categoriesMenu(_ photo: ReferencePhoto) -> some View {
+        let current = photo.categories
+        let automatic = CompositionFilter.automatic(for: photo.spec)
+        return Menu {
+            ForEach(CompositionFilter.taggable, id: \.self) { option in
+                Button {
+                    var updated = current
+                    if updated.contains(option) { updated.remove(option) } else { updated.insert(option) }
+                    appState.setReferenceCategories(id: photo.id, categories: updated == automatic ? nil : updated)
+                } label: {
+                    if current.contains(option) {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+            }
+            if photo.userCategories != nil {
+                Divider()
+                Button {
+                    appState.setReferenceCategories(id: photo.id, categories: nil)
+                } label: {
+                    Label("Use Automatic", systemImage: "arrow.uturn.backward")
+                }
+            }
+        } label: {
+            Label("Categories", systemImage: "tag")
         }
     }
 
@@ -611,8 +782,8 @@ private struct SourceSwitch: View {
                     .frame(width: segment)
                     .offset(x: progress * segment)
                 HStack(spacing: 0) {
-                    segmentButton("Explore", .explore, emphasized: progress < 0.5)
-                    segmentButton("Yours", .yours, emphasized: progress >= 0.5)
+                    segmentButton("Explore", .explore, emphasis: 1 - yoursEmphasis)
+                    segmentButton("Yours", .yours, emphasis: yoursEmphasis)
                 }
             }
         }
@@ -621,15 +792,33 @@ private struct SourceSwitch: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color(.systemGray6)))
     }
 
-    private func segmentButton(_ title: String, _ value: GalleryHomeView.Source, emphasized: Bool) -> some View {
+    /// 0 = Explore emphasized, 1 = Yours; eases across the middle of the
+    /// thumb's travel so both labels change weight the same way.
+    private var yoursEmphasis: CGFloat {
+        let x = min(max((progress - 0.25) / 0.5, 0), 1)
+        return x * x * (3 - 2 * x)
+    }
+
+    /// Font weight can't animate, so a regular and a bold copy cross-fade
+    /// (centered, so the wider bold grows evenly from the middle).
+    private func segmentButton(_ title: String, _ value: GalleryHomeView.Source, emphasis: CGFloat) -> some View {
         Button {
             onSelect(value)
         } label: {
-            Text(title)
-                .font(.system(.subheadline, weight: emphasized ? .bold : .regular))
-                .foregroundStyle(emphasized ? Color.primary : Color.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
+            ZStack {
+                Text(title)
+                    .font(.system(.subheadline, weight: .regular))
+                    .foregroundStyle(Color.secondary)
+                    .opacity(1 - emphasis)
+                Text(title)
+                    .font(.system(.subheadline, weight: .bold))
+                    .foregroundStyle(Color.primary)
+                    .opacity(emphasis)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selection == value ? .isSelected : [])
@@ -666,6 +855,104 @@ private struct SubjectToggle: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+// MARK: - Page swipe
+
+/// Installs the Explore / Yours swipe: `HorizontalPagePan` on iOS 18+, the
+/// SwiftUI drag (simultaneous with the scroll view) on iOS 17.
+struct PageSwipeModifier<LegacyDrag: Gesture>: ViewModifier {
+    let isEnabled: Bool
+    let legacyDrag: LegacyDrag
+    let legacyDragLive: Bool
+    let onBegan: () -> Void
+    let onChanged: (CGSize) -> Void
+    let onEnded: (_ translation: CGSize, _ predicted: CGSize) -> Void
+    let onCancelled: () -> Void
+    let onLegacyDragFinished: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.gesture(HorizontalPagePan(
+                isEnabled: isEnabled,
+                onBegan: onBegan,
+                onChanged: onChanged,
+                onEnded: onEnded,
+                onCancelled: onCancelled
+            ))
+        } else {
+            content
+                .simultaneousGesture(legacyDrag, including: isEnabled ? .all : .subviews)
+                .onChange(of: legacyDragLive) { _, live in
+                    guard !live else { return }
+                    onLegacyDragFinished()
+                }
+        }
+    }
+}
+
+/// A pan that fails at once unless the touch is moving sideways, and runs
+/// alongside the scroll view's own pan. When it begins it cancels the
+/// touch for the tile underneath (no tap, no context menu).
+@available(iOS 18.0, *)
+struct HorizontalPagePan: UIGestureRecognizerRepresentable {
+    var isEnabled: Bool
+    var onBegan: () -> Void
+    var onChanged: (CGSize) -> Void
+    var onEnded: (_ translation: CGSize, _ predicted: CGSize) -> Void
+    var onCancelled: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        pan.isEnabled = isEnabled
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let t = recognizer.translation(in: recognizer.view)
+        let translation = CGSize(width: t.x, height: t.y)
+        switch recognizer.state {
+        case .began:
+            onBegan()
+            onChanged(translation)
+        case .changed:
+            onChanged(translation)
+        case .ended:
+            // Roughly where a flick would carry on to (as `predictedEndTranslation`).
+            let v = recognizer.velocity(in: recognizer.view)
+            onEnded(translation, CGSize(width: t.x + v.x * 0.25, height: t.y + v.y * 0.25))
+        case .cancelled, .failed:
+            onCancelled()
+        default:
+            break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
+            var motion = pan.velocity(in: pan.view)
+            if motion == .zero { motion = pan.translation(in: pan.view) }
+            return abs(motion.x) > abs(motion.y) * 1.3
+        }
+
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }
 

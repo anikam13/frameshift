@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Combine
 import PhotosUI
 
 /// The camera (Paper page "01 · Camera foundation"). Dark Apple-native chrome:
@@ -14,11 +15,15 @@ struct CameraView: View {
     @EnvironmentObject var appState: AppState
     @StateObject private var vm = CameraViewModel()
 
-    // Hold on the reference thumbnail: full reference, opaque, in the
-    // overlay's placement until the finger lifts. The task is the pending
-    // hold-threshold timer; cancelled when the finger lifts early (= tap).
+    @State private var qrSession: UUID?
+    @State private var qrResult: String?
+    @State private var qrFailed = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    // Hold the reference thumbnail to peek until the finger lifts.
     @State private var showReferencePeek = false
     @State private var peekArmTask: Task<Void, Never>?
+    @StateObject private var recorder = VideoRecorder()
     @State private var isSessionPresented = false
     @AppStorage(FirstUseTour.cameraDoneKey) private var cameraTourDone = false
     @State private var cameraTourStep: Int?
@@ -61,12 +66,18 @@ struct CameraView: View {
                 vm.setCameraModeActive(isCameraMode)
                 vm.setLiveVisionSuspended(appState.isBackgroundVisionBusy)
             }
-            .onDisappear { vm.onDisappear() }
+            .onDisappear { recorder.stop(); endQR(); vm.onDisappear() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { recorder.stop(); endQR() }
+            }
             .onChange(of: appState.selectedTab) { _, _ in
+                if !isCameraMode { recorder.stop(); endQR() }
                 vm.setCameraModeActive(isCameraMode)
             }
+            .onChange(of: appState.cameraWarmUpRequest) { _, _ in
+                vm.warmUpFromGallery()
+            }
             .onChange(of: vm.isFeedSettled, initial: true) { _, settled in
-                appState.isCameraFeedSettled = settled
                 if settled { feedHasSettledOnce = true }
             }
             .onChange(of: appState.isBackgroundVisionBusy) { _, busy in
@@ -102,12 +113,28 @@ struct CameraView: View {
             .onChange(of: appState.activeReference?.spec) { _, _ in
                 vm.updateActiveSpec(activeSpec)
             }
-            .fullScreenCover(isPresented: $isSessionPresented) {
+            .onReceive(NotificationCenter.default.publisher(
+                for: AVCaptureSession.wasInterruptedNotification, object: vm.camera.session
+            ).merge(with: NotificationCenter.default.publisher(
+                for: AVCaptureSession.runtimeErrorNotification, object: vm.camera.session
+            )).receive(on: DispatchQueue.main)) { _ in recorder.stop() }
+            .alert("Video couldn’t be saved", isPresented: Binding(
+                get: { recorder.failedURL != nil }, set: { _ in }
+            )) {
+                Button("Try Again") { recorder.retry() }
+                Button("Discard Video", role: .destructive) { recorder.discard() }
+            } message: {
+                Text("Check Photos access and available storage, then try again.")
+            }
+            .sheet(isPresented: $isSessionPresented) {
                 SessionGalleryView()
                     .environmentObject(appState)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
             }
-            .onChange(of: appState.sessionSavedCount) { old, new in
-                guard new > old else { return }
+            .onChange(of: appState.lastConfirmedShotID) { _, new in
+                guard new == appState.sessionShots.first?.id else { return }
                 flashSavedCaption()
             }
             .task(id: cameraTourTrigger) { await startCameraTourIfNeeded() }
@@ -121,7 +148,7 @@ struct CameraView: View {
                 Button("Try Again") { appState.retryFailedSave() }
                 Button("Discard Photo", role: .destructive) { appState.discardFailedSave() }
             } message: {
-                Text("This photo hasn’t been saved to Photos.")
+                Text("This photo hasn’t been saved. Check Photos access in Settings and available storage, then try again.")
             }
             .sheet(isPresented: $isPickerPresented) {
                 ReferencePickerSheet(detent: $pickerDetent)
@@ -182,7 +209,7 @@ struct CameraView: View {
                 RecreateMorphView(
                     request: morph,
                     cutout: appState.references.first { $0.id == morph.referenceID }?.personCutout,
-                    isReady: appState.isCameraFeedSettled && appState.isOverlayReady(for: morph.referenceID),
+                    isReady: vm.isFeedSettled,
                     viewfinder: appState.viewfinderFrame,
                     overlayOpacity: referenceOverlayOpacity
                 ) {
@@ -204,7 +231,20 @@ struct CameraView: View {
 
     private var cameraScreen: some View {
         VStack(spacing: 0) {
-            topBar
+            if qrSession != nil {
+                HStack {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                    Spacer()
+                    Button("Done", action: endQR).frame(minHeight: 44)
+                }
+                .padding(.horizontal)
+                .foregroundStyle(.white)
+            } else {
+                topBar
+                    .opacity(recorder.phase == .idle ? 1 : 0)
+                    .disabled(recorder.phase != .idle)
+                    .overlay { recordingStatus }
+            }
 
             if let notice = activeNotice {
                 NoticeToast(
@@ -226,13 +266,42 @@ struct CameraView: View {
 
             Spacer(minLength: 0)
 
-            if cameraUsable {
-                zoomRow
+            if qrSession != nil {
+                Text("Point the camera at a QR code")
+                    .foregroundStyle(.white)
+                    .padding()
+            } else {
+                if cameraUsable { zoomRow }
+                captureControls
             }
-            captureControls
         }
         .background(rootBackground.ignoresSafeArea())
         .animation(.easeOut(duration: 0.2), value: activeNotice?.message)
+        .sheet(isPresented: Binding(
+            get: { qrResult != nil || qrFailed },
+            set: { if !$0 { endQR() } }
+        )) {
+            QRResultView(value: qrResult, done: endQR)
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func startQR() {
+        let id = UUID()
+        qrSession = id
+        vm.camera.setQRHandler { value in
+            guard qrSession == id else { return }
+            qrResult = value
+            qrFailed = value == nil
+        }
+    }
+
+    private func endQR() {
+        guard qrSession != nil else { return }
+        qrSession = nil
+        qrResult = nil
+        qrFailed = false
+        vm.camera.setQRHandler(nil)
     }
 
     // MARK: Top bar
@@ -342,6 +411,7 @@ struct CameraView: View {
             isEvalHUDVisible: isEvalVisible,
             setGrid: { vm.isGridVisible = $0 },
             setAspect: { vm.captureAspect = $0 },
+            scanQR: startQR,
             setEval: setEval
         )
         .equatable()
@@ -421,7 +491,7 @@ struct CameraView: View {
             }
             .clipped()
             .overlay(alignment: .top) {
-                if cameraUsable, let unavailable = unavailableReference {
+                if qrSession == nil, cameraUsable, let unavailable = unavailableReference {
                     ReferenceUnavailableCard(
                         onRetry: { appState.retryAnalysis(id: unavailable.id) },
                         onDismiss: { dismissedUnavailableIDs.insert(unavailable.id) }
@@ -429,7 +499,7 @@ struct CameraView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 20)
                     .transition(.opacity)
-                } else if cameraUsable, let pill = coachingContent {
+                } else if recorder.phase == .idle, qrSession == nil, cameraUsable, let pill = coachingContent {
                     CoachingPill(content: pill) {
                         withAnimation(.easeOut(duration: 0.2)) {
                             vm.isCoachingCollapsed.toggle()
@@ -443,7 +513,7 @@ struct CameraView: View {
             }
             #if DEBUG
             .overlay(alignment: .bottomLeading) {
-                if cameraUsable && vm.isEvalHUDVisible {
+                if qrSession == nil && cameraUsable && vm.isEvalHUDVisible {
                     CoachEvalHUD(eval: vm.eval) { vm.isEvalHUDVisible = false }
                         .padding(10)
                 }
@@ -475,70 +545,73 @@ struct CameraView: View {
                         .onEnded { _ in vm.handleExposureDragEnded() }
                 )
 
-            // Shutter blink: the feed blacks out for an instant per frame.
-            Color.black
-                .opacity(vm.shutterBlinkVisible ? 1 : 0)
-                .allowsHitTesting(false)
-
-            if let ref = appState.activeReference {
-                let contentSize = activeSpec?.referenceSize ?? ref.image.size
-                let fitRect = ImageContentMapper.contentRect(
-                    contentSize: contentSize, in: geo.size, mode: .fit
-                )
-
-                // Overlay mode: person-only cutout at the fixed 35%; the full
-                // frame is the fallback when segmentation found no person.
-                if vm.aidMode.showsOverlay {
-                    Image(uiImage: ref.personCutout ?? ref.image)
-                        .resizable()
-                        .frame(width: fitRect.width, height: fitRect.height)
-                        .position(x: fitRect.midX, y: fitRect.midY)
-                        .opacity(appState.isRecreateMorphInFlight ? 0 : referenceOverlayOpacity)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-
-                if showReferencePeek {
-                    Image(uiImage: ref.image)
-                        .resizable()
-                        .frame(width: fitRect.width, height: fitRect.height)
-                        .position(x: fitRect.midX, y: fitRect.midY)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-            }
-
-            if vm.isGridVisible {
-                GridOverlay()
-                    .opacity(vm.overlayOpacity(whenFocused: 0.6))
+            if qrSession == nil {
+                // Shutter blink: the feed blacks out for an instant per frame.
+                Color.black
+                    .opacity(vm.shutterBlinkVisible ? 1 : 0)
                     .allowsHitTesting(false)
-            }
 
-            // Guides mode: one fixed head-target circle plus a contextual
-            // level that appears only while noticeably tilted.
-            if vm.aidMode.showsGuides, let spec = activeSpec {
-                if spec.hasTrustedPitch || spec.hasTrustedRoll {
-                    TiltPitchGuide(
-                        roll: vm.deviceRoll,
-                        pitch: vm.devicePitch,
-                        targetRoll: spec.coachRollTarget,
-                        targetPitch: spec.targetPitch ?? 0,
-                        isLevel: vm.isLevel,
-                        showPitch: spec.hasTrustedPitch,
-                        showRoll: spec.hasTrustedRoll
+                if let ref = appState.activeReference {
+                    let contentSize = activeSpec?.referenceSize ?? ref.image.size
+                    let fitRect = ImageContentMapper.contentRect(
+                        contentSize: contentSize, in: geo.size, mode: .fit
                     )
-                    .opacity(levelOpacity)
-                    .animation(.easeOut(duration: 0.25), value: vm.compositionProgress.levelOK)
-                    .allowsHitTesting(false)
+
+                    // Overlay mode: person-only cutout at the fixed 35%; the full
+                    // frame is the fallback when segmentation found no person.
+                    if vm.aidMode.showsOverlay {
+                        Image(uiImage: ref.personCutout ?? ref.image)
+                            .resizable()
+                            .frame(width: fitRect.width, height: fitRect.height)
+                            .position(x: fitRect.midX, y: fitRect.midY)
+                            .opacity(appState.isRecreateMorphInFlight ? 0 : referenceOverlayOpacity)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+
+                    if showReferencePeek {
+                        Image(uiImage: ref.image)
+                            .resizable()
+                            .frame(width: fitRect.width, height: fitRect.height)
+                            .position(x: fitRect.midX, y: fitRect.midY)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+
+                if vm.isGridVisible {
+                    GridOverlay()
+                        .opacity(vm.overlayOpacity(whenFocused: 0.6))
+                        .allowsHitTesting(false)
+                }
+
+                // Guides mode: one fixed head-target circle plus a contextual
+                // level that appears only while noticeably tilted.
+                if vm.aidMode.showsGuides, let spec = activeSpec {
+                    if spec.hasTrustedPitch || spec.hasTrustedRoll {
+                        TiltPitchGuide(
+                            roll: vm.deviceRoll,
+                            pitch: vm.devicePitch,
+                            targetRoll: spec.coachRollTarget,
+                            targetPitch: spec.targetPitch ?? 0,
+                            isLevel: vm.isLevel,
+                            showPitch: spec.hasTrustedPitch,
+                            showRoll: spec.hasTrustedRoll
+                        )
+                        .opacity(levelOpacity)
+                        .animation(.easeOut(duration: 0.25), value: vm.compositionProgress.levelOK)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    }
+
+                    SubjectPlacementGuide(
+                        spec: spec,
+                        isAligned: vm.compositionProgress.allSatisfied
+                    )
+                    .opacity(vm.overlayOpacity(whenFocused: 0.4))
                     .transition(.opacity)
                 }
 
-                SubjectPlacementGuide(
-                    spec: spec,
-                    isAligned: vm.compositionProgress.allSatisfied
-                )
-                .opacity(vm.overlayOpacity(whenFocused: 0.4))
-                .transition(.opacity)
             }
 
             if let point = vm.focusPoint {
@@ -680,10 +753,67 @@ struct CameraView: View {
             .opacity(cameraUsable ? 1 : 0)
             .disabled(!cameraUsable)
         }
-        .padding(.horizontal, 30)
+        .disabled(recorder.phase != .idle)
+        .allowsHitTesting(recorder.phase == .idle)
+        .opacity(recorder.phase == .idle ? 1 : 0.35)
+        .overlay { videoButton.offset(x: 65) }
+        .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 20)
         .frame(height: 108)
+    }
+
+    @ViewBuilder private var recordingStatus: some View {
+        Group {
+            switch recorder.phase {
+            case .idle: EmptyView()
+            case .preparing: Text("Starting video…")
+            case .saving: Text("Saving video…")
+            case .recording(let start):
+                TimelineView(.periodic(from: start, by: 1)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(start)))
+                    HStack(spacing: 7) {
+                        Circle().fill(.red).frame(width: 9, height: 9)
+                        Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
+                            .monospacedDigit()
+                    }
+                    .accessibilityLabel("Recording video, \(elapsed) seconds")
+                }
+            }
+        }
+        .font(.headline)
+        .foregroundStyle(.white)
+    }
+
+    private var videoButton: some View {
+        Button {
+            if recorder.phase == .idle {
+                recorder.start(camera: vm.camera, state: appState,
+                               wide: vm.captureAspect == .sixteenNine, front: vm.isFrontCamera)
+            } else {
+                recorder.stop()
+            }
+        } label: {
+            ZStack {
+                Circle().fill(Color.cameraControl).frame(width: 36, height: 36)
+                switch recorder.phase {
+                case .idle:
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                case .recording:
+                    RoundedRectangle(cornerRadius: 3).fill(.red).frame(width: 17, height: 17)
+                case .preparing, .saving:
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(recorder.phase == .idle ? "Record video" : "Stop recording")
+        .disabled(vm.cameraAuthorizationState != .authorized || vm.isBursting ||
+                  recorder.phase == .saving || recorder.phase == .preparing)
     }
 
     /// Most recent capture with the session's saved-photo count badge.
@@ -716,7 +846,13 @@ struct CameraView: View {
                 .accessibilityLabel("Photos from this session: \(appState.sessionSavedCount)")
                 // Paper "Capture saved feedback": a quiet caption, no toast.
                 .overlay(alignment: .bottomLeading) {
-                    if showSavedCaption {
+                    if appState.savingIDs.contains(last.id) {
+                        Text("Saving…")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .fixedSize()
+                            .offset(y: 24)
+                    } else if showSavedCaption {
                         Text("Saved to Photos")
                             .font(.system(size: 13))
                             .foregroundStyle(.white)
@@ -839,9 +975,12 @@ struct CameraView: View {
 
     private func capture() {
         let referenceAtCapture = appState.activeReference
+        let background = CaptureBackgroundTime()
+        let timestamp = Date()
         vm.capturePhoto { image in
-            guard let image else { return }
-            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id)
+            guard let image else { background.finish(); return }
+            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id,
+                                     capturedAt: timestamp, background: background)
         }
     }
 
@@ -851,19 +990,9 @@ struct CameraView: View {
     private func startBurst() {
         let referenceAtCapture = appState.activeReference
         let burstID = UUID()
-        vm.startBurst { image in
-            // Downsample off the main actor — at burst rate the display-size
-            // render of each full capture would otherwise stall the viewfinder.
-            let maxSize = UIImage.displayMaxPixelSize
-            Task.detached(priority: .userInitiated) {
-                let display = image.downsampled(maxPixelSize: maxSize)
-                await MainActor.run {
-                    _ = appState.insertCapturedShot(
-                        display: display, full: image,
-                        referenceID: referenceAtCapture?.id, burstID: burstID
-                    )
-                }
-            }
+        vm.startBurst { image, timestamp, background in
+            appState.addCapturedShot(image, referenceID: referenceAtCapture?.id, burstID: burstID,
+                                     capturedAt: timestamp, background: background)
         }
     }
 
@@ -889,6 +1018,7 @@ private struct CameraMoreMenu: View, Equatable {
     let isEvalHUDVisible: Bool
     let setGrid: (Bool) -> Void
     let setAspect: (CameraViewModel.CaptureAspect) -> Void
+    let scanQR: () -> Void
     let setEval: (Bool) -> Void
 
     static func == (a: Self, b: Self) -> Bool {
@@ -901,6 +1031,9 @@ private struct CameraMoreMenu: View, Equatable {
         Menu {
             Button { setGrid(!isGridVisible) } label: {
                 Label(isGridVisible ? "Hide Grid" : "Show Grid", systemImage: "grid")
+            }
+            Button(action: scanQR) {
+                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
             }
             Section("Aspect Ratio") {
                 aspectButton("4:3 · Posts", .fourThree)
@@ -931,6 +1064,54 @@ private struct CameraMoreMenu: View, Equatable {
                 Label(title, systemImage: "checkmark")
             } else {
                 Text(title)
+            }
+        }
+    }
+}
+
+enum QRLink {
+    static func webURL(_ text: String) -> URL? {
+        guard let url = URL(string: text, encodingInvalidCharacters: false),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+}
+
+private struct QRResultView: View {
+    let value: String?
+    let done: () -> Void
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let value {
+                        Text(verbatim: value).textSelection(.enabled)
+                        if let url = QRLink.webURL(value) {
+                            Link(destination: url) {
+                                Label("Open Website", systemImage: "safari")
+                            }
+                        }
+                        Button {
+                            UIPasteboard.general.string = value
+                            copied = true
+                        } label: {
+                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        }
+                    } else {
+                        Text("Couldn’t scan the QR code. Close this sheet and try again.")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("QR Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done", action: done) }
             }
         }
     }

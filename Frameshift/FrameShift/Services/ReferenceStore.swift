@@ -20,10 +20,13 @@ nonisolated struct ReferenceStore {
             var isFavorite: Bool?
             var useCount: Int?
             var lastUsedAt: Date?
+            /// User-edited categories (`CompositionFilter` raw values) for an
+            /// import; nil = automatic. Strings keep this store nonisolated.
+            var categories: [String]?
 
             private enum CodingKeys: String, CodingKey {
                 case id, importedAt, analyzerVersion, analysisFailed, spec, bundledAssetName
-                case isFavorite, useCount, lastUsedAt
+                case isFavorite, useCount, lastUsedAt, categories
             }
 
             init(
@@ -35,7 +38,8 @@ nonisolated struct ReferenceStore {
                 bundledAssetName: String? = nil,
                 isFavorite: Bool? = nil,
                 useCount: Int? = nil,
-                lastUsedAt: Date? = nil
+                lastUsedAt: Date? = nil,
+                categories: [String]? = nil
             ) {
                 self.id = id
                 self.importedAt = importedAt
@@ -46,6 +50,7 @@ nonisolated struct ReferenceStore {
                 self.isFavorite = isFavorite
                 self.useCount = useCount
                 self.lastUsedAt = lastUsedAt
+                self.categories = categories
             }
 
             init(from decoder: Decoder) throws {
@@ -58,6 +63,7 @@ nonisolated struct ReferenceStore {
                 isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite)
                 useCount = try c.decodeIfPresent(Int.self, forKey: .useCount)
                 lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
+                categories = try c.decodeIfPresent([String].self, forKey: .categories)
                 // A single stale/partial ShotSpec must not fail the whole
                 // library decode (that used to wipe references from memory).
                 if c.contains(.spec), try c.decodeNil(forKey: .spec) == false {
@@ -78,6 +84,7 @@ nonisolated struct ReferenceStore {
                 try c.encodeIfPresent(isFavorite, forKey: .isFavorite)
                 try c.encodeIfPresent(useCount, forKey: .useCount)
                 try c.encodeIfPresent(lastUsedAt, forKey: .lastUsedAt)
+                try c.encodeIfPresent(categories, forKey: .categories)
             }
         }
         var activeReferenceID: UUID?
@@ -95,6 +102,7 @@ nonisolated struct ReferenceStore {
         let isFavorite: Bool
         let useCount: Int
         let lastUsedAt: Date?
+        let categories: [String]?
         /// True when cached analysis is missing or version-stale.
         let needsAnalysis: Bool
         /// Cutout PNG exists on disk — load via `loadCutout` when needed.
@@ -193,6 +201,7 @@ nonisolated struct ReferenceStore {
                 isFavorite: entry.isFavorite ?? false,
                 useCount: entry.useCount ?? 0,
                 lastUsedAt: entry.lastUsedAt,
+                categories: entry.categories,
                 needsAnalysis: needsAnalysis,
                 hasCutoutOnDisk: hasCutout && !needsAnalysis && !failed
             )

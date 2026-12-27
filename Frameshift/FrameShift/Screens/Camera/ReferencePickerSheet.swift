@@ -125,8 +125,9 @@ struct ReferencePickerSheet: View {
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
+            .onChange(of: collection) { filter = .all }
 
-            if collection == .explore {
+            if collection == .explore || availableFilters.count > 1 {
                 chips
             }
 
@@ -148,7 +149,7 @@ struct ReferencePickerSheet: View {
                         ForEach(items) { ref in gridTile(ref) }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, collection == .explore ? 0 : 14)
+                    .padding(.top, collection == .explore || availableFilters.count > 1 ? 0 : 14)
                     .padding(.bottom, 24)
                 }
             }
@@ -159,7 +160,7 @@ struct ReferencePickerSheet: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(availableFilters, id: \.self) { option in
-                    let selected = filter == option
+                    let selected = activeFilter == option
                     Button {
                         UISelectionFeedbackGenerator().selectionChanged()
                         filter = option
@@ -247,23 +248,32 @@ struct ReferencePickerSheet: View {
 
     private var visibleReferences: [ReferencePhoto] {
         switch collection {
-        case .yours:   return appState.importedReferences
-        case .explore: return appState.curatedReferences.filter(filter.matches)
+        case .yours:   return appState.importedReferences.filter(activeFilter.matches)
+        case .explore: return appState.curatedReferences.filter(activeFilter.matches)
         }
     }
 
-    /// Only categories the analyzer can actually classify. Seated / Couples /
-    /// Groups need curated tags (gallery phase) and stay hidden until then.
+    private var collectionReferences: [ReferencePhoto] {
+        collection == .explore ? appState.curatedReferences : appState.importedReferences
+    }
+
+    /// A chip that no longer has photos (one removed or retagged) falls back to All.
+    private var activeFilter: CompositionFilter {
+        availableFilters.contains(filter) ? filter : .all
+    }
+
+    /// Only categories that have at least one photo in this collection.
     private var availableFilters: [CompositionFilter] {
-        CompositionFilter.allCases.filter { option in
-            option == .all || appState.curatedReferences.contains(where: option.matches)
+        let refs = collectionReferences
+        return CompositionFilter.allCases.filter { option in
+            option == .all || refs.contains(where: option.matches)
         }
     }
 }
 
 /// Explore composition chips. Curated photos use their hand tags
 /// (`CuratedCatalog`: bundled + remote feed); imports fall back to `ShotSpec.framing`.
-enum CompositionFilter: CaseIterable, Hashable {
+enum CompositionFilter: String, CaseIterable, Hashable {
     case all, fullBody, portraits, seated, couples, groups
 
     var title: String {
@@ -278,14 +288,28 @@ enum CompositionFilter: CaseIterable, Hashable {
     }
 
     func matches(_ ref: ReferencePhoto) -> Bool {
-        if self != .all, let name = ref.bundledAssetName, let tags = CuratedCatalog.tags(for: name) {
-            return tags.contains(self)
-        }
-        switch self {
-        case .all:       return true
-        case .fullBody:  return ref.spec?.framing == .wide
-        case .portraits: return ref.spec.map { $0.framing != .wide } ?? false
-        case .seated, .couples, .groups: return false
-        }
+        self == .all || ref.categories.contains(self)
+    }
+
+    /// The categories a photo can carry (everything but All).
+    static let taggable: [CompositionFilter] = [.fullBody, .portraits, .seated, .couples, .groups]
+
+    /// What analysis can tell on its own. Seated isn't detected; the user
+    /// adds it from the long-press Categories menu.
+    static func automatic(for spec: ShotSpec?) -> Set<CompositionFilter> {
+        guard let spec else { return [] }
+        var tags: Set<CompositionFilter> = [spec.framing == .wide ? .fullBody : .portraits]
+        if spec.personCount == 2 { tags.insert(.couples) }
+        if spec.personCount >= 3 { tags.insert(.groups) }
+        return tags
+    }
+}
+
+extension ReferencePhoto {
+    /// Curated photos: their hand tags. Imports: the user's own picks if
+    /// they edited them, otherwise what analysis found.
+    var categories: Set<CompositionFilter> {
+        if let name = bundledAssetName, let tags = CuratedCatalog.tags(for: name) { return tags }
+        return userCategories ?? CompositionFilter.automatic(for: spec)
     }
 }

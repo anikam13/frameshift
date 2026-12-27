@@ -131,7 +131,7 @@ enum CuratedCatalog {
         for entry in manifest.references {
             let key = RemoteReferenceFeed.key(for: entry.id)
             // Untagged entries fall back to Vision framing for the chips.
-            let parsed = Set((entry.tags ?? []).compactMap(CompositionFilter.init(feedTag:)))
+            let parsed = Set((entry.tags ?? []).compactMap { CompositionFilter(feedTag: $0) })
             if !parsed.isEmpty { tags[key] = parsed }
             switch entry.subject?.lowercased() {
             case "women": subjects[key] = .women

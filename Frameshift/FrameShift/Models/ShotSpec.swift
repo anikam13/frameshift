@@ -8,7 +8,7 @@ nonisolated struct ShotSpec: Equatable, Codable {
 
     /// Bump when VisionAnalyzer / estimator logic changes coaching geometry,
     /// categories, or trust rules. Mismatched stored versions reanalyze once.
-    static let analyzerVersion = 4
+    static let analyzerVersion = 5
 
     // Full-body detection (distance / framing coaching)
     let subjectTop: CGFloat
@@ -60,6 +60,9 @@ nonisolated struct ShotSpec: Equatable, Codable {
     /// Visual low/high-angle look when EXIF attitude is missing (screenshots,
     /// generated stills). Coaching still uses `targetPitch`.
     let angleLook: AngleLook
+    /// People in frame (prominent ones only: background passers-by are
+    /// ignored). Drives the automatic Couples / Groups categories on imports.
+    let personCount: Int
 
     enum HeadBoundsSource: String, Equatable, Codable {
         case faceRect, faceLandmarks, pose, fallback
@@ -113,6 +116,7 @@ nonisolated struct ShotSpec: Equatable, Codable {
         case headCenterX, headCenterY, headRadius, headBoundsSource
         case targetRoll, targetPitch, pitchConfidence, rollConfidence
         case rollSource, recommendedZoom, bodyCoverage, angleLook, referenceSize
+        case personCount
     }
 
     private struct PointDTO: Codable {
@@ -143,7 +147,8 @@ nonisolated struct ShotSpec: Equatable, Codable {
         pitchConfidence: Double, rollConfidence: Double,
         rollSource: RollSource, recommendedZoom: CGFloat,
         bodyCoverage: BodyCoverage, angleLook: AngleLook,
-        referenceSize: CGSize
+        referenceSize: CGSize,
+        personCount: Int = 1
     ) {
         self.subjectTop = subjectTop
         self.subjectLeft = subjectLeft
@@ -172,6 +177,7 @@ nonisolated struct ShotSpec: Equatable, Codable {
         self.bodyCoverage = bodyCoverage
         self.angleLook = angleLook
         self.referenceSize = referenceSize
+        self.personCount = personCount
     }
 
     init(from decoder: Decoder) throws {
@@ -205,6 +211,7 @@ nonisolated struct ShotSpec: Equatable, Codable {
         bodyCoverage = try c.decodeIfPresent(BodyCoverage.self, forKey: .bodyCoverage) ?? .unknown
         angleLook = try c.decodeIfPresent(AngleLook.self, forKey: .angleLook) ?? .none
         referenceSize = try c.decode(SizeDTO.self, forKey: .referenceSize).size
+        personCount = try c.decodeIfPresent(Int.self, forKey: .personCount) ?? 1
     }
 
     func encode(to encoder: Encoder) throws {
@@ -236,6 +243,7 @@ nonisolated struct ShotSpec: Equatable, Codable {
         try c.encode(bodyCoverage, forKey: .bodyCoverage)
         try c.encode(angleLook, forKey: .angleLook)
         try c.encode(SizeDTO(referenceSize), forKey: .referenceSize)
+        try c.encode(personCount, forKey: .personCount)
     }
 
     func boxRect(in size: CGSize) -> CGRect {

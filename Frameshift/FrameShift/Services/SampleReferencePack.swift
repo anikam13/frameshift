@@ -9,7 +9,7 @@ import Foundation
 /// Explore photos arrive through `RemoteReferenceFeed` without an app update;
 /// this pack stays the offline fallback.
 enum SampleReferencePack {
-    static let assetNames = [
+    nonisolated static let assetNames = [
         "SampleRefCinqueFloral",
         "SampleRefAlleyWhite",
         "SampleRefCoastalDress",

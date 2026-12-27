@@ -69,7 +69,7 @@ final class SimulatedCameraFeed {
         }
         // The sensor delivers landscape buffers that LiveVisionAnalyzer reads
         // with orientation .right — so store the frame rotated 90° CCW.
-        let pixelBuffer = rendered.cgImage.flatMap(Self.landscapeBuffer(from:))
+        let pixelBuffer = rendered.cgImage.flatMap { Self.landscapeBuffer(from: $0) }
         lock.withLock {
             _frame = rendered
             buffer = pixelBuffer

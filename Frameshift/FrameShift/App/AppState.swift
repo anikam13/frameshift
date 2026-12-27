@@ -4,8 +4,37 @@ import Combine
 /// Serializes Vision / person-segmentation so restore, imports, and the
 /// sample pack never stampede the Neural Engine against the camera.
 private actor VisionWorkQueue {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
     func run(_ body: @Sendable () async -> Void) async {
+        // Actors are reentrant across await. Hand off one slot in FIFO order.
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
         await body()
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
+    }
+}
+
+/// Give an accepted shutter press time to finish if the phone locks again.
+/// iOS can expire this allowance, so ending it must be idempotent.
+@MainActor
+final class CaptureBackgroundTime {
+    private var token: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        token = UIApplication.shared.beginBackgroundTask(withName: "Save capture") { [weak self] in
+            self?.finish()
+        }
+    }
+
+    func finish() {
+        guard token != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(token)
+        token = .invalid
     }
 }
 
@@ -33,23 +62,8 @@ class AppState: ObservableObject {
     /// holds the overlay back until it lands so the person isn't shown twice.
     @Published var morphReferenceID: UUID?
     var isRecreateMorphInFlight: Bool { morphReferenceID != nil }
-    /// Mirrors `CameraViewModel.isFeedSettled` for the Recreate scan, which
-    /// can be hosted outside the camera (the preview cover).
-    @Published var isCameraFeedSettled = false
-
-    /// Is this reference's overlay final? True once its cutout is in memory,
-    /// or when no cutout is coming (analysis failed). An unanalyzed import
-    /// stays false — the scan's timeout covers it.
-    func isOverlayReady(for id: UUID) -> Bool {
-        guard let ref = references.first(where: { $0.id == id }) else { return true }
-        return ref.personCutout != nil || ref.analysisFailed || cutoutLookupDone.contains(id)
-    }
-
-    /// References whose on-disk cutout lookup finished — found or not (no
-    /// person segmented). Lets the reveal stop waiting for a cutout that
-    /// doesn't exist.
-    @Published private(set) var cutoutLookupDone: Set<UUID> = []
-
+    /// Opening a preview warms up the camera after long gallery browsing.
+    @Published var cameraWarmUpRequest = 0
     /// Quick-row Recreate: the camera hosts the morph above the gallery.
     @Published var recreateMorph: RecreateMorphRequest?
 
@@ -89,19 +103,21 @@ class AppState: ObservableObject {
 
     var hasReferences: Bool { !references.isEmpty }
 
-    func addReference(_ photo: ReferencePhoto, imageData: Data) {
+    @discardableResult
+    func addReference(_ photo: ReferencePhoto, imageData: Data) -> Task<Void, Never> {
         let hadActive = activeReference != nil
         references.insert(photo, at: 0)
         // Importing doesn't change what the camera is shooting against —
         // only Recreate / the picker does. Keep the active reference's index.
         activeReferenceIndex = hadActive ? activeReferenceIndex + 1 : 0
         let id = photo.id
-        Task.detached(priority: .utility) { [store] in
+        let write = Task.detached(priority: .utility) { [store] in
             if !store.saveImageData(imageData, id: id) {
                 await MainActor.run { self.showTransientNotice("Couldn't save this reference") }
             }
         }
         persistManifest()
+        return write
     }
 
     /// Shared import path for PhotosPicker and sample pack.
@@ -191,6 +207,13 @@ class AppState: ObservableObject {
         setActiveReference(id: id)   // persists the manifest
     }
 
+    /// nil returns an import to automatic categories.
+    func setReferenceCategories(id: UUID, categories: Set<CompositionFilter>?) {
+        guard let index = references.firstIndex(where: { $0.id == id }) else { return }
+        references[index].userCategories = categories
+        persistManifest()
+    }
+
     func setReferenceFavorite(id: UUID, isFavorite: Bool) {
         guard let index = references.firstIndex(where: { $0.id == id }) else { return }
         references[index].isFavorite = isFavorite
@@ -237,21 +260,26 @@ class AppState: ObservableObject {
     /// A session ends after `sessionInactivityLimit` without a capture;
     /// switching references never resets it.
     @Published private(set) var sessionShotIDs: [UUID] = []
+    @Published private(set) var lastConfirmedShotID: UUID?
+    @Published private(set) var savingIDs: Set<UUID> = []
+    private var saveTasks: [UUID: Task<Void, Never>] = [:]
+    private var cacheWrites: [UUID: Task<Void, Never>] = [:]
+    private var manifestWrite: Task<Void, Never>?
+    private var sessionRestore: Task<Void, Never>?
     private var lastSessionCaptureAt: Date?
     /// Provisional — the UX spec leaves the exact threshold open.
     static let sessionInactivityLimit: TimeInterval = 30 * 60
 
     var sessionSavedCount: Int { sessionShotIDs.count }
 
-    /// Ends a stale session before a new capture lands in it.
-    /// Shots confirmed saved to Photos in the current session, newest first.
+    /// Display a capture as soon as its preview exists. Only confirmed
+    /// Photos writes count toward the badge and the on-disk manifest.
     var sessionShots: [CapturedPhoto] {
-        if let last = lastSessionCaptureAt,
-           Date().timeIntervalSince(last) > Self.sessionInactivityLimit {
-            return []
-        }
-        let ids = Set(sessionShotIDs)
-        return capturedShots.filter { ids.contains($0.id) }
+        let stale = lastSessionCaptureAt.map {
+            Date().timeIntervalSince($0) > Self.sessionInactivityLimit
+        } ?? false
+        let visible = stale ? savingIDs : savingIDs.union(sessionShotIDs)
+        return capturedShots.filter { visible.contains($0.id) }
     }
 
     /// Ends a stale session when the camera or session gallery appears, so an
@@ -311,7 +339,10 @@ class AppState: ObservableObject {
         } else {
             manifest = nil
         }
-        Task.detached(priority: .utility) { [captureCache] in
+        // Preserve snapshot order even when multiple Photos callbacks arrive together.
+        let previous = manifestWrite
+        manifestWrite = Task.detached(priority: .utility) { [captureCache] in
+            await previous?.value
             captureCache.saveManifest(manifest)
         }
     }
@@ -327,6 +358,11 @@ class AppState: ObservableObject {
     private func syncSessionIDs() {
         let existing = Set(capturedShots.map(\.id))
         sessionShotIDs.removeAll { !existing.contains($0) }
+        pendingFailures.removeAll { !existing.contains($0) }
+        if let id = failedSaveShotID, !existing.contains(id) {
+            failedSaveShotID = nil
+            presentNextFailure()
+        }
         persistSessionManifest()
     }
 
@@ -336,6 +372,7 @@ class AppState: ObservableObject {
         }
         rollSessionIfStale()
         lastSessionCaptureAt = Date()
+        lastConfirmedShotID = id
         sessionShotIDs.insert(id, at: 0)
         persistSessionManifest()
     }
@@ -351,11 +388,9 @@ class AppState: ObservableObject {
         Task.detached(priority: .userInitiated) { [store] in
             let cutout = store.loadCutout(id: id)
             guard let cutout else {
-                await MainActor.run { _ = self.cutoutLookupDone.insert(id) }
                 return
             }
             await MainActor.run {
-                self.cutoutLookupDone.insert(id)
                 guard let idx = self.references.firstIndex(where: { $0.id == id }),
                       self.references[idx].personCutout == nil
                 else { return }
@@ -380,11 +415,13 @@ class AppState: ObservableObject {
             store.loadAll()
         }.value
 
+        let repairKey = "didRetryBundledImageWritesV1"
         if restored.references.isEmpty {
             // First launch: the curated Explore set ships in the bundle.
             // Seed it, then analyze in the background (gallery comes first).
             await seedBundledSamplesIntoLibrary()
             guard !references.isEmpty else { return }
+            UserDefaults.standard.set(true, forKey: repairKey)
             let ids = references.map(\.id)
             scheduleRestoreAnalysis(activeID: ids[0], queuedIDs: Array(ids.dropFirst()), yieldForCamera: false)
             return
@@ -403,7 +440,8 @@ class AppState: ObservableObject {
                 bundledAssetName: $0.bundledAssetName,
                 isFavorite: $0.isFavorite,
                 useCount: $0.useCount,
-                lastUsedAt: $0.lastUsedAt
+                lastUsedAt: $0.lastUsedAt,
+                userCategories: $0.categories.map { Set($0.compactMap(CompositionFilter.init(rawValue:))) }
             )
         }
         if let activeID = restored.activeID,
@@ -422,7 +460,19 @@ class AppState: ObservableObject {
             ensureCutoutLoaded(for: activeID)
         }
 
-        let needingIDs = restored.references.filter(\.needsAnalysis).map(\.id)
+        // Older builds could mark a bundled photo failed before its JPEG existed.
+        // Retry those once, preserving real failures on subsequent launches.
+        if !UserDefaults.standard.bool(forKey: repairKey) {
+            for index in references.indices where references[index].analysisFailed {
+                if let name = references[index].bundledAssetName,
+                   SampleReferencePack.assetNames.contains(name) {
+                    references[index].analysisFailed = false
+                }
+            }
+            persistManifest()
+            UserDefaults.standard.set(true, forKey: repairKey)
+        }
+        let needingIDs = references.filter { !$0.analysisFailed && $0.spec == nil }.map(\.id)
         guard !needingIDs.isEmpty else { return }
 
         let ordered = needingIDs.contains(activeID)
@@ -448,9 +498,11 @@ class AppState: ObservableObject {
                 return (name, display, data)
             }
         }.value
-        for (name, display, data) in prepared {
+        // Restore analysis reads the JPEG from disk. Finish the atomic writes first.
+        let writes = prepared.map { name, display, data in
             addReference(ReferencePhoto(image: display, bundledAssetName: name), imageData: data)
         }
+        for write in writes { await write.value }
     }
 
     /// Pulls new Explore references from `RemoteReferenceFeed` (once per
@@ -545,17 +597,29 @@ class AppState: ObservableObject {
             while !UserDefaults.standard.bool(forKey: Welcome.doneKey) {
                 try? await Task.sleep(for: .milliseconds(300))
             }
-            await performVisionWork {
-                // Let AVCaptureSession.startRunning claim the first beat.
-                if yieldForCamera {
-                    try? await Task.sleep(for: .milliseconds(800))
+            if yieldForCamera {
+                try? await Task.sleep(for: .milliseconds(800))
+            }
+            var remaining = [activeID] + queuedIDs
+            while !remaining.isEmpty && !Task.isCancelled {
+                // Re-evaluate between photos. Let live detection run while
+                // the camera is open instead of processing the entire gallery.
+                guard let index = Self.nextAnalysisIndex(
+                    pending: remaining, selected: activeReference?.id, camera: selectedTab == .camera
+                ) else {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
                 }
-                await analyzeOne(activeID)
-                for id in queuedIDs {
-                    await analyzeOne(id)
-                }
+                let id = remaining.remove(at: index)
+                guard references.contains(where: { $0.id == id }) else { continue }
+                await performVisionWork { await analyzeOne(id) }
             }
         }
+    }
+
+    static func nextAnalysisIndex(pending: [UUID], selected: UUID?, camera: Bool) -> Int? {
+        if let selected, let index = pending.firstIndex(of: selected) { return index }
+        return camera ? nil : pending.indices.first
     }
 
     /// Runs Vision work one job at a time and publishes busy state for the camera.
@@ -585,7 +649,8 @@ class AppState: ObservableObject {
                     bundledAssetName: photo.bundledAssetName,
                     isFavorite: photo.isFavorite ? true : nil,
                     useCount: photo.useCount > 0 ? photo.useCount : nil,
-                    lastUsedAt: photo.lastUsedAt
+                    lastUsedAt: photo.lastUsedAt,
+                    categories: photo.userCategories.map { $0.map(\.rawValue).sorted() }
                 )
             }
         ))
@@ -708,78 +773,99 @@ class AppState: ObservableObject {
 
     // MARK: Captured shots
 
-    /// Single-shot path: downsamples off-main so a full-res capture never freezes the viewfinder / gallery on insert.
-    func addCapturedShot(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil) {
+    func addCapturedShot(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil,
+                         capturedAt: Date, background: CaptureBackgroundTime) {
         let maxSize = UIImage.displayMaxPixelSize
-        Task.detached(priority: .userInitiated) {
-            let display = image.downsampled(maxPixelSize: maxSize)
-            await MainActor.run {
-                _ = self.insertCapturedShot(
-                    display: display, full: image,
-                    referenceID: referenceID, burstID: burstID
-                )
-            }
+        Task {
+            let display = await Task.detached(priority: .userInitiated) {
+                image.downsampled(maxPixelSize: maxSize)
+            }.value
+            insertCapturedShot(display: display, full: image, referenceID: referenceID,
+                               burstID: burstID, capturedAt: capturedAt, background: background)
         }
     }
 
-    /// Like `addCapturedShot` but returns the new id after the insert lands.
-    func addCapturedShotAsync(_ image: UIImage, referenceID: UUID?, burstID: UUID? = nil) async -> UUID {
-        let maxSize = UIImage.displayMaxPixelSize
-        let display = await Task.detached(priority: .userInitiated) {
-            image.downsampled(maxPixelSize: maxSize)
-        }.value
-        return insertCapturedShot(
-            display: display, full: image,
-            referenceID: referenceID, burstID: burstID
-        )
-    }
-
-    /// Burst-path variant: the caller downsamples off the main actor first —
-    /// shots land up to 10/s during a burst, and downsampling each one here
-    /// would freeze the viewfinder for the whole hold.
     @discardableResult
-    func insertCapturedShot(display: UIImage, full image: UIImage, referenceID: UUID?, burstID: UUID?) -> UUID {
+    func insertCapturedShot(display: UIImage, full image: UIImage, referenceID: UUID?, burstID: UUID?,
+                            capturedAt: Date = Date(), background: CaptureBackgroundTime? = nil,
+                            save: @escaping (UIImage) async -> PhotoLibrarySaver.SaveResult = PhotoLibrarySaver.save) -> UUID {
         rollSessionIfStale()
-        let shot = CapturedPhoto(image: display, referenceID: referenceID, burstID: burstID)
-        capturedShots.insert(shot, at: 0)
+        let shot = CapturedPhoto(id: UUID(), image: display, capturedAt: capturedAt,
+                                 referenceID: referenceID, burstID: burstID, isBurstBest: false)
+        let id = shot.id
+        let index = capturedShots.firstIndex { $0.capturedAt <= capturedAt } ?? capturedShots.endIndex
+        capturedShots.insert(shot, at: index)
+        savingIDs.insert(id)
 
-        // Temporary full-size copy for share / Add to References / retry;
-        // a failure here only costs full resolution, so it stays silent.
-        Task.detached(priority: .utility) { [captureCache] in
+        // Restore prunes orphan files. Never let it prune a fresh capture.
+        let restore = startSessionRestore()
+        let write = Task.detached(priority: .utility) { [captureCache] in
             guard let data = image.jpegData(compressionQuality: 0.92) else { return }
-            captureCache.saveImageData(data, id: shot.id)
+            await restore.value
+            _ = captureCache.saveImageData(data, id: id)
         }
-
-        Task.detached(priority: .utility) {
-            let result = await PhotoLibrarySaver.save(image)
-            await MainActor.run {
-                switch result {
-                // Only a confirmed Photos save counts toward the session —
-                // a failed save must not read as saved.
-                case .saved(let assetID): self.noteSessionSaved(id: shot.id, photosAssetID: assetID)
-                case .deniedOrRestricted: self.notePhotoLibraryDenied()
-                case .failed:             self.failedSaveShotID = shot.id
-                }
+        cacheWrites[id] = write
+        saveTasks[id] = Task {
+            let result = await save(image)
+            await restore.value
+            // Wait for the full-resolution copy before offering retry or discard.
+            switch result {
+            case .saved: break
+            case .failed, .deniedOrRestricted: await write.value
             }
+            completePhotoSave(id: id, result: result)
+            let snapshot = manifestWrite
+            await write.value
+            await snapshot?.value
+            cacheWrites[id] = nil
+            saveTasks[id] = nil
+            background?.finish()
         }
-        return shot.id
+        return id
     }
 
-    /// A capture whose Photos save failed; the camera asks Try Again /
-    /// Discard Photo (Paper "Photo save failed").
-    @Published var failedSaveShotID: UUID?
+    func waitForSave(id: UUID) async {
+        await saveTasks[id]?.value
+    }
 
-    func retryFailedSave() {
+    // Several photos can finish together during a burst. Present one failure
+    // at a time and keep unconfirmed shots out of the saved count and manifest.
+    @Published private(set) var failedSaveShotID: UUID?
+    private var pendingFailures: [UUID] = []
+
+    private func completePhotoSave(id: UUID, result: PhotoLibrarySaver.SaveResult) {
+        savingIDs.remove(id)
+        switch result {
+        case .saved(let assetID):
+            dismissPhotoLibraryDeniedNotice()
+            noteSessionSaved(id: id, photosAssetID: assetID)
+        case .deniedOrRestricted, .failed:
+            if case .deniedOrRestricted = result { notePhotoLibraryDenied() }
+            pendingFailures.append(id)
+            presentNextFailure()
+        }
+    }
+
+    private func presentNextFailure() {
+        guard failedSaveShotID == nil, !pendingFailures.isEmpty else { return }
+        failedSaveShotID = pendingFailures.removeFirst()
+    }
+
+    func retryFailedSave(save: @escaping (UIImage) async -> PhotoLibrarySaver.SaveResult = PhotoLibrarySaver.save) {
         guard let id = failedSaveShotID else { return }
         failedSaveShotID = nil
-        Task {
-            guard let image = await loadFullShot(id: id) ?? capturedShots.first(where: { $0.id == id })?.image
-            else { return }
-            switch await PhotoLibrarySaver.save(image) {
-            case .saved(let assetID): noteSessionSaved(id: id, photosAssetID: assetID)
-            case .deniedOrRestricted: notePhotoLibraryDenied()
-            case .failed:             failedSaveShotID = id
+        savingIDs.insert(id)
+        let background = CaptureBackgroundTime()
+        saveTasks[id] = Task {
+            defer {
+                saveTasks[id] = nil
+                background.finish()
+                presentNextFailure()
             }
+            let image = await loadFullShot(id: id) ?? capturedShots.first(where: { $0.id == id })?.image
+            guard let image else { savingIDs.remove(id); return }
+            completePhotoSave(id: id, result: await save(image))
+            await manifestWrite?.value
         }
     }
 
@@ -787,6 +873,7 @@ class AppState: ObservableObject {
         guard let id = failedSaveShotID else { return }
         failedSaveShotID = nil
         removeCapturedShot(id: id)
+        Task { presentNextFailure() }
     }
 
     /// Re-runs Vision for a reference ("Couldn't prepare reference" → Try Again).
@@ -810,6 +897,8 @@ class AppState: ObservableObject {
     /// never landed have no asset and are only removed from the session.
     func deleteCapturedShots(ids: [UUID]) async -> CaptureDeleteOutcome {
         let wanted = Set(ids)
+        // A pending asset has no Photos identifier yet. Wait before deleting.
+        for id in wanted { await waitForSave(id: id) }
         let shots = capturedShots.filter { wanted.contains($0.id) }
         guard !shots.isEmpty else { return .deleted(0) }
         switch await PhotoLibrarySaver.deleteAssets(localIdentifiers: shots.compactMap(\.photosAssetID)) {
@@ -853,7 +942,8 @@ class AppState: ObservableObject {
     /// Full-resolution capture from the session cache (memory holds
     /// display-sized bitmaps). Nil once the session's cache is gone.
     func loadFullShot(id: UUID) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) { [captureCache] in
+        await cacheWrites[id]?.value
+        return await Task.detached(priority: .userInitiated) { [captureCache] in
             captureCache.loadFullImage(id: id)
         }.value
     }
@@ -862,12 +952,24 @@ class AppState: ObservableObject {
     /// the app (last capture within `sessionInactivityLimit`); otherwise
     /// clears the cache. Also removes stores from pre-redesign builds.
     func restoreSessionFromPreviousLaunch() async {
+        await startSessionRestore().value
+    }
+
+    private func startSessionRestore() -> Task<Void, Never> {
+        if let sessionRestore { return sessionRestore }
+        let restore = Task { await self.loadPreviousSession() }
+        sessionRestore = restore
+        return restore
+    }
+
+    private func loadPreviousSession() async {
         let limit = Self.sessionInactivityLimit
         let restored = await Task.detached(priority: .utility) { [captureCache] in
             captureCache.restoreOpenSession(limit: limit)
         }.value
-        guard let restored, capturedShots.isEmpty else { return }
-        capturedShots = restored.shots.map {
+        guard let restored else { return }
+        let existing = Set(capturedShots.map(\.id))
+        let previous = restored.shots.filter { !existing.contains($0.shot.id) }.map {
             CapturedPhoto(
                 id: $0.shot.id, image: $0.image, capturedAt: $0.shot.capturedAt,
                 referenceID: $0.shot.referenceID, burstID: $0.shot.burstID,
@@ -875,8 +977,9 @@ class AppState: ObservableObject {
                 photosAssetID: $0.shot.photosAssetID
             )
         }
-        sessionShotIDs = capturedShots.map(\.id)
-        lastSessionCaptureAt = restored.lastCaptureAt
+        capturedShots.append(contentsOf: previous)
+        sessionShotIDs.append(contentsOf: previous.map(\.id))
+        lastSessionCaptureAt = max(lastSessionCaptureAt ?? .distantPast, restored.lastCaptureAt)
     }
 
     #if DEBUG
