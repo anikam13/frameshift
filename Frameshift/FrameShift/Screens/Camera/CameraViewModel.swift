@@ -745,9 +745,11 @@ class CameraViewModel: ObservableObject {
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            // Stopped after long gallery browsing: stay off until needed.
-            guard let self, !self.isPausedForGallery else { return }
-            self.camera.configure()
+            // The observer runs on the main queue. Keep an idle gallery paused.
+            MainActor.assumeIsolated {
+                guard let self, !self.isPausedForGallery else { return }
+                self.camera.configure()
+            }
         }
     }
 

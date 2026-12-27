@@ -127,6 +127,19 @@ final class FrameShiftUITests: XCTestCase {
     }
 
     @MainActor
+    func testSwitchingFromScrolledExploreShowsFirstImport() {
+        let app = launch()
+        let yours = app.buttons["Yours"]
+        XCTAssertTrue(yours.waitForExistence(timeout: 5))
+        app.swipeUp()
+        yours.tap()
+        let firstImport = element(app, "Your reference")
+        XCTAssertTrue(firstImport.waitForExistence(timeout: 5))
+        XCTAssertTrue(firstImport.wait(for: \.isHittable, toEqual: true, timeout: 3))
+        XCTAssertGreaterThanOrEqual(firstImport.frame.minY, yours.frame.maxY)
+    }
+
+    @MainActor
     func testExploreTourStepsThrough() throws {
         let app = launch(tours: true)
         XCTAssertTrue(app.staticTexts["Pick a photo"].waitForExistence(timeout: 5))
